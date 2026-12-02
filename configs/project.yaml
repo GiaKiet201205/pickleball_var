@@ -1,0 +1,90 @@
+# ============================================================
+#  PICKLEBALL VAR - cấu hình chung
+#  Sửa file này thay vì sửa code.
+# ============================================================
+
+cameras:
+  top:                       # camera trên cao quay xuống
+    view: topdown
+    description: "Camera trên cao quay xuống - dùng để lấy VỊ TRÍ bóng/người trên sân"
+  side:                      # camera góc thường
+    view: side
+    description: "Camera góc thường (bên hông / sau baseline) - dùng để bắt THỜI ĐIỂM bóng chạm đất"
+
+paths:
+  videos: data/videos
+  frames: data/frames
+  prelabels: data/prelabels
+  labels: data/labels
+  datasets: data/dataset
+  calibration: data/calibration
+  models: models
+  runs: runs
+  outputs: outputs
+
+# ---------- 1. Trích frame từ video ----------
+extract:
+  stride: 6                  # lấy 1 frame mỗi N frame (video 60fps, stride 6 = 10 ảnh/giây)
+  max_frames: 0              # 0 = không giới hạn; >0 = tự tăng stride để mỗi video tối đa N ảnh
+  jpg_quality: 95
+  skip_static: true          # bỏ frame gần giống frame trước (lúc nghỉ giữa các pha bóng)
+  motion_threshold: 0.5
+
+# ---------- 2. Gán nhãn ----------
+label:
+  box_px: 16                 # kích thước ô vuông bao quanh bóng khi click (pixel ảnh gốc)
+
+# ---------- 3. Chuẩn bị dataset ----------
+dataset:
+  val_ratio: 0.2
+  block_frames: 300          # chia theo khối ~300 frame liên tiếp để tập val không "rò rỉ" sang train
+  seed: 42
+
+# ---------- 4. Train detector bóng ----------
+train:
+  base_model: yolo11s.pt     # yolo11n.pt (nhẹ) | yolo11s.pt | yolo11m.pt (nặng, chính xác hơn)
+  imgsz: 1280                # QUAN TRỌNG: bóng nhỏ -> dùng 1280 (hoặc 1536 nếu đủ VRAM)
+  epochs: 100
+  batch: 8                   # hết VRAM thì giảm 4 / 2, hoặc đặt -1 để tự chọn
+  patience: 30
+  workers: 4
+  device: ""                 # "" = tự chọn GPU nếu có; "cpu"; "0"; "0,1"
+  scale: 0.3                 # augment scale nhẹ (mặc định 0.5 làm bóng quá nhỏ)
+
+# ---------- 5. Phân tích video (VAR) ----------
+analyze:
+  ball_model: models/ball_best.pt     # chưa có thì tự dùng yolo11s COCO 'sports ball' để chạy thử
+  ball_conf: 0.15
+  ball_imgsz: 1280
+  pose_model: yolo11n-pose.pt         # có thể đổi yolo11s-pose.pt cho chính xác hơn
+  pose_imgsz: 960
+  pose_conf: 0.4
+  pose_stride: 1                      # 1 = pose mọi frame; 2 = mỗi 2 frame (nhanh hơn)
+  tracker:
+    gate_px: 80              # bán kính cổng liên kết detection với dự đoán Kalman
+    max_missed: 10           # mất bóng quá N frame thì bỏ track
+    static_thresh: 25        # vị trí xuất hiện >N lần = vật đứng yên (logo, giày...) -> loại
+    q: 4.0                   # nhiễu quá trình (tăng nếu bóng đổi hướng gắt)
+    r: 2.0                   # nhiễu đo (pixel)
+    max_interp: 8            # nội suy tối đa N frame mất bóng
+    min_seg_len: 4           # đoạn track ngắn hơn N frame coi là nhiễu
+  events:
+    bounce_win: 3
+    bounce_min_vy: 1.5       # px/frame - vận tốc rơi tối thiểu để tính là bóng nảy (camera side)
+    bounce_ratio: [0.2, 1.4] # |vy sau| / |vy trước| (hệ số nảy)
+    speed_drop_ratio: [0.45, 0.9]   # camera top: tốc độ sau/trước khi nảy
+    speed_drop_max_angle: 25
+    hit_win: 3
+    hit_min_angle: 30        # độ - đổi hướng đột ngột
+    hit_accel_ratio: 1.6     # tốc độ sau/trước
+    hit_min_speed: 3.0       # px/frame
+    hit_radius_scale: 0.45   # bán kính tìm cổ tay quanh bóng = scale * cạnh lớn bbox người
+  court:
+    contact_radius_m: 0.02   # bán kính vết chạm của bóng trên sân (bóng liếm vạch vẫn tính IN)
+    close_band_m: 0.04       # |khoảng cách tới vạch| < ngưỡng này -> đánh dấu "sát vạch" cho trọng tài
+    foot_margin_m: 0.10      # nới vùng kitchen khi kiểm tra chân (bù mũi giày so với cổ chân)
+    rally_gap_s: 4.0
+  fusion:
+    prefer: top              # lấy vị trí chạm đất từ camera top (ít méo phối cảnh); side dùng để bắt thời điểm
+    match_tol_s: 0.10
+    agree_tol_m: 0.25

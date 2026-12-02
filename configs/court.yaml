@@ -1,0 +1,6 @@
+# Kích thước sân pickleball (đo tới mép NGOÀI của vạch). 1 ft = 0.3048 m
+# Hệ toạ độ: gốc (0,0) tại góc baseline A - biên trái (đứng ở baseline A nhìn về phía lưới).
+#   X: 0 -> 6.096 (trái -> phải)     Y: 0 -> 13.411 (baseline A -> baseline B)
+width_ft: 20
+length_ft: 44
+nvz_ft: 7            # Non-Volley Zone (kitchen) tính từ lưới

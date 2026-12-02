@@ -1,0 +1,19 @@
+# Dùng nếu bạn thích conda:  conda env create -f environment.yml
+name: pickvar
+channels: [pytorch, nvidia, conda-forge, defaults]
+dependencies:
+  - python=3.11
+  - pip
+  - pytorch
+  - torchvision
+  - pytorch-cuda=12.1   # xoá dòng này nếu máy không có GPU NVIDIA
+  - pip:
+      - ultralytics>=8.3.0
+      - opencv-python>=4.9
+      - numpy>=1.24
+      - scipy
+      - pyyaml
+      - tqdm
+      - pandas
+      - matplotlib
+      - streamlit>=1.35

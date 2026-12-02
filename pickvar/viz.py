@@ -1,0 +1,63 @@
+"""Vẽ overlay kết quả lên frame (dùng cho video xuất ra & giao diện trọng tài)."""
+from __future__ import annotations
+import bisect
+
+import cv2
+
+from .court import CourtHomography, draw_court_on_image
+
+SKELETON = [(5, 6), (5, 7), (7, 9), (6, 8), (8, 10), (5, 11), (6, 12), (11, 12), (11, 13), (13, 15), (12, 14), (14, 16)]
+STATE_COLOR = {"det": (0, 255, 255), "interp": (255, 160, 0), "pred": (160, 160, 160)}
+
+
+class Overlay:
+    def __init__(self, result: dict, H: CourtHomography | None = None, trail=25, event_hold=45):
+        self.res, self.H, self.trail, self.hold = result, H, trail, event_hold
+        self.ball = {b["f"]: b for b in result["ball"]}
+        self.players = {int(k): v for k, v in result["players"].items()}
+        self.pkeys = sorted(self.players)
+        self.events = result["events"]
+
+    def draw(self, frame, f: int):
+        img = frame.copy()
+        if self.H is not None:
+            draw_court_on_image(img, self.H, (0, 255, 255), 2)
+        # người chơi
+        i = bisect.bisect_left(self.pkeys, f)
+        near = [self.pkeys[j] for j in (i - 1, i) if 0 <= j < len(self.pkeys)]
+        if near:
+            k = min(near, key=lambda a: abs(a - f))
+            if abs(k - f) <= 3:
+                for p in self.players[k]:
+                    x1, y1, x2, y2 = map(int, p["bbox"])
+                    cv2.rectangle(img, (x1, y1), (x2, y2), (255, 200, 0), 2)
+                    cv2.putText(img, f"P{p['id']}", (x1, y1 - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 200, 0), 2)
+                    for a, b in SKELETON:
+                        if p["kpts"][a][2] > .3 and p["kpts"][b][2] > .3:
+                            cv2.line(img, tuple(map(int, p["kpts"][a][:2])), tuple(map(int, p["kpts"][b][:2])), (0, 200, 255), 2)
+                    for idx in (15, 16):
+                        if p["kpts"][idx][2] > .3:
+                            cv2.circle(img, tuple(map(int, p["kpts"][idx][:2])), 6, (0, 0, 255), -1)
+        # đường bay
+        pts = [(self.ball[g]["x"], self.ball[g]["y"], self.ball[g]["state"]) for g in range(f - self.trail, f + 1) if g in self.ball]
+        for a, b in zip(pts[:-1], pts[1:]):
+            cv2.line(img, (int(a[0]), int(a[1])), (int(b[0]), int(b[1])), STATE_COLOR.get(b[2], (0, 255, 255)), 2, cv2.LINE_AA)
+        if f in self.ball:
+            cv2.circle(img, (int(self.ball[f]["x"]), int(self.ball[f]["y"])), 8, (0, 255, 0), 2)
+        # sự kiện
+        y = 30
+        for ev in self.events:
+            if 0 <= f - ev["frame"] <= self.hold:
+                if ev["type"] == "bounce":
+                    v = ev.get("verdict", "?")
+                    col = (0, 200, 0) if v == "IN" else (0, 0, 255) if v == "OUT" else (200, 200, 200)
+                    cv2.circle(img, tuple(map(int, ev["image_xy"])), 14, col, 3)
+                    txt = f"BOUNCE {v}" + (" (close)" if ev.get("close_call") else "")
+                elif ev["type"] == "hit":
+                    txt, col = f"HIT P{ev['player_id']}", (255, 200, 0)
+                else:
+                    txt, col = f"KITCHEN? P{ev['player_id']}", (0, 140, 255)
+                cv2.putText(img, txt, (20, y), cv2.FONT_HERSHEY_SIMPLEX, 0.9, col, 2, cv2.LINE_AA)
+                y += 34
+        cv2.putText(img, f"frame {f}", (20, img.shape[0] - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        return img

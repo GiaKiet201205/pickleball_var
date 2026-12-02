@@ -1,0 +1,4 @@
+[server]
+maxUploadSize = 8000
+[browser]
+gatherUsageStats = false
