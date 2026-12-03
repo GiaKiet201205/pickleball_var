@@ -31,7 +31,7 @@ def _add_court_feet(persons, H):
 
 
 def analyze_camera(video, cam, cfg, calib_path=None, ball_model=None, use_pose=True,
-                   max_frames=0, device=None, progress=None) -> dict:
+                   max_frames=0, device=None, progress=None, on_frame=None) -> dict:
     video = Path(video)
     acfg = cfg["analyze"]
     view = cfg["cameras"][cam]["view"]
@@ -59,10 +59,13 @@ def analyze_camera(video, cam, cfg, calib_path=None, ball_model=None, use_pose=T
         o = tracker.update(f, detector(frame))
         if o:
             raw.append(o)
+        persons = []
         if pose and f % acfg["pose_stride"] == 0:
             persons = _add_court_feet(pose(frame), H)
             if persons:
                 players[f] = persons
+        if on_frame:
+            on_frame(f, o, persons, fps, info, H, frame)
         if progress and f % 10 == 0:
             progress(f, n)
         f += 1

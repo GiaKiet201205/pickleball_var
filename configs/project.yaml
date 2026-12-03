@@ -42,8 +42,8 @@ dataset:
 
 # ---------- 4. Train detector bóng ----------
 train:
-  base_model: yolo11s.pt     # yolo11n.pt (nhẹ) | yolo11s.pt | yolo11m.pt (nặng, chính xác hơn)
-  imgsz: 1280                # QUAN TRỌNG: bóng nhỏ -> dùng 1280 (hoặc 1536 nếu đủ VRAM)
+  base_model: yolo11m.pt     # yolo11n.pt (nhẹ) | yolo11s.pt | yolo11m.pt (nặng, chính xác hơn)
+  imgsz: 1536                # QUAN TRỌNG: bóng nhỏ -> dùng 1280 (hoặc 1536 nếu đủ VRAM)
   epochs: 100
   batch: 8                   # hết VRAM thì giảm 4 / 2, hoặc đặt -1 để tự chọn
   patience: 30
@@ -55,7 +55,7 @@ train:
 analyze:
   ball_model: models/ball_best.pt     # chưa có thì tự dùng yolo11s COCO 'sports ball' để chạy thử
   ball_conf: 0.15
-  ball_imgsz: 1280
+  ball_imgsz: 1536
   pose_model: yolo11n-pose.pt         # có thể đổi yolo11s-pose.pt cho chính xác hơn
   pose_imgsz: 960
   pose_conf: 0.4

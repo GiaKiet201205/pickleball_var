@@ -28,11 +28,28 @@ Kích hoạt môi trường: `.venv\Scripts\activate` (Windows) / `source .venv/
 
 ## 2. Cách dùng
 
-### Cách dễ nhất: giao diện web
+### Giao diện quy trình VAR bằng Streamlit
 ```
 run_app.bat        (Windows)        bash run_app.sh      (Linux/macOS)
 ```
 7 tab đi đúng quy trình: **Video → Frame → Gán nhãn → Train → Sân → Phân tích → Trọng tài**.
+
+### Giao diện phân tích trận đấu (React)
+Frontend và backend được tách riêng: `frontend/` (React + Vite) và `backend/` (FastAPI). Tại thư mục gốc, cài backend một lần:
+```bash
+python -m pip install -r backend/requirements.txt
+```
+Mở hai terminal trong thư mục dự án:
+```bash
+# Terminal 1 — API phân tích
+python -m uvicorn backend.app.main:app --reload
+
+# Terminal 2 — giao diện React
+cd frontend
+npm install
+npm run dev
+```
+Mở địa chỉ Vite hiển thị trong terminal (thường là `http://localhost:5173`). Chọn camera và chế độ **Đơn/Đôi**, sau đó chọn video: hệ thống tự tải lên và bắt đầu phân tích, không cần nút chạy riêng. Trong khi xử lý, giao diện hiển thị tuần tự khung hình AI vừa phân tích với khung người chơi và điểm bóng đánh dấu; khi hoàn tất, video gốc có thể phát lại cùng các dấu nhận diện theo thời gian. Chế độ Đơn ghép P1/P2 ở hai nửa sân; chế độ Đôi ghép P1/P2 và P3/P4. Bảng bên cạnh cập nhật dần số lần chạm, bóng nảy và sự kiện; heatmap tổng hợp sau khi phân tích xong. Số lần chạm dựa trên đổi hướng bóng kết hợp vị trí cổ tay; đây là kết quả hỗ trợ, không thay thế việc xem lại video. Heatmap cần hiệu chuẩn sân cho camera đã chọn.
 
 ### Hoặc dùng dòng lệnh
 ```bash
@@ -66,6 +83,7 @@ pickvar/                 court.py (Homography, IN/OUT, Kitchen) · tracker.py (K
 scripts/                 01…08 + check_env.py
 app/streamlit_app.py     giao diện web
 tests/test_core.py       kiểm thử phần lõi:  python tests/test_core.py
+tests/test_web_api.py    kiểm thử gán đội và heatmap: python tests/test_web_api.py
 ```
 
 ## 4. Cách hệ thống ra phán quyết

@@ -1,9 +1,4 @@
-"""Bước 2 (tuỳ chọn nhưng nên làm): Gán nhãn tự động bằng model có sẵn để đỡ phải click từng ảnh.
- - Lần đầu: dùng yolo11s COCO (class 32 = sports ball).
- - Về sau (vòng lặp): dùng chính model bóng đã train:
-       python scripts/02_prelabel.py --cam top --model models/ball_best.pt --classes 0 --force
-Kết quả ghi vào data/prelabels/<cam>/ ; công cụ 03_label_ball.py sẽ hiển thị để bạn sửa/duyệt.
-"""
+
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -37,7 +32,11 @@ def main():
         if a.device:
             kw["device"] = a.device
         found = 0
-        for p, r in zip(todo, tqdm(model.predict([str(p) for p in todo], **kw), total=len(todo))):
+        def _batched_predict(paths, bs=8):
+            for i in range(0, len(paths), bs):
+                yield from model.predict([str(p) for p in paths[i:i + bs]], **kw)
+
+        for p, r in zip(todo, tqdm(_batched_predict(todo, bs=8), total=len(todo))):
             lines = []
             for xywhn, c in zip(r.boxes.xywhn.tolist(), r.boxes.conf.tolist()):
                 lines.append("0 {:.6f} {:.6f} {:.6f} {:.6f} {:.4f}".format(*xywhn, c))
