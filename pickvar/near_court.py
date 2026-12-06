@@ -1,0 +1,173 @@
+"""Verified floor-contact calls: overhead full court and perspective near half."""
+import bisect
+import cv2
+import numpy as np
+from .court import CourtHomography,COURT_W,COURT_L,NET_Y,line_call
+from .court_detection import detect_court_from_lines,detect_top_court
+from .rally_rules import landing_rule
+
+
+_UNSET=object()
+
+
+class NearCourtTracker:
+    def __init__(self,fps,manual=None,view='side',full_court=False):
+        self.interval=max(5,round(fps*.5))
+        self.manual=manual
+        self.history={}
+        self.current=None
+        self.last_good=None
+        self.previous=None
+        self.last_refresh=-self.interval
+        self.view=view
+        self.scope='full' if full_court or view in ('top','topdown') else 'near'
+
+    def update(self,f,frame,detected=_UNSET):
+        small=cv2.cvtColor(cv2.resize(frame,(64,36)),cv2.COLOR_BGR2GRAY)
+        cut=self.previous is not None and np.abs(small.astype(float)-self.previous).mean()>25
+        self.previous=small.astype(float)
+        changed=False
+        if cut or f-self.last_refresh>=self.interval:
+            if detected is _UNSET:detected=(detect_top_court(frame) if self.view in ('top','topdown') else detect_court_from_lines(frame))
+            previous=self.current
+            self.current=None
+            if detected is None and not cut and previous is not None and self.last_good is not None and f-self.last_good<=self.interval*1.5:
+                self.current=dict(previous,geometry_held=True)
+            if detected is not None:
+                projection=detected.projection()
+                if self.manual is not None:
+                    manual_corners=self.manual.court_to_image([[0,COURT_L],[COURT_W,COURT_L],[COURT_W,0],[0,0]])
+                    if np.linalg.norm(manual_corners-detected.corners,axis=1).mean()<max(2.,detected.pixel_uncertainty):
+                        projection=self.manual
+                self.last_good=f
+                automatic=projection is not self.manual
+                self.current={'H':projection.H.tolist(),'corners':detected.corners.tolist(),
+                              'quality':detected.quality,'scope':self.scope,'view':self.view,'orientation':'side_on' if detected.supports.get('side_on') else 'baseline',
+                              'source':'automatic_white_lines' if automatic else 'confirmed_calibration',
+                              'uncertainty_m':max(projection.meta.get('uncertainty_m',.02),detected.projection().meta['uncertainty_m']),
+                              'fit_rms_cm':projection.meta.get('rms_cm')}
+            self.history[f]=self.current
+            self.last_refresh=f
+            changed=True
+        return self.current,changed
+
+    def status(self):
+        name='toàn sân' if self.scope=='full' else 'nửa sân gần camera'
+        return {'ready':self.current is not None,'scope':self.scope,
+                'source':self.current['source'] if self.current else None,
+                'message':(f'Đã đọc {name}; tự động phân tích điểm nảy và IN/OUT' if self.current else f'Chưa xác định rõ đường biên {name}')}
+
+
+def apply_near_half_calls(events,players,projections,fps,cfg,automatic=False):
+    if not projections:return events
+    snapshots={int(k):v for k,v in projections.items()}
+    keys=sorted(snapshots)
+    player_keys=sorted(players)
+    court_cfg=cfg['analyze']['court']
+    calls=[]
+    for event in events:
+        if event['type']!='bounce':
+            calls.append(event);continue
+        item=dict(event)
+        for key in ('verdict','court_xy','signed_dist_m','close_call','line_call_reason','line_call_status','rule','rule_reason'):
+            item.pop(key,None)
+        f=item['frame_exact']
+        index=bisect.bisect_right(keys,f)-1
+        snapshot=snapshots[keys[index]] if index>=0 and f-keys[index]<=max(5,round(fps)) else None
+        if snapshot is None or not item.get('image_xy'):
+            item.update(line_call_status='court_unavailable',needs_review=True)
+            calls.append(item);continue
+        # A moving camera cannot use the previous half-second's court plane
+        # unchanged at a disputed landing. Interpolate matched painted corners
+        # only across fresh, consistent observations; refuse abrupt changes.
+        if index+1<len(keys) and keys[index]<f<keys[index+1]:
+            following=snapshots[keys[index+1]]
+            if following and snapshot.get('corners') and following.get('corners') and keys[index+1]-keys[index]<=fps:
+                a=np.asarray(snapshot['corners'],np.float32);b=np.asarray(following['corners'],np.float32)
+                drift=float(np.linalg.norm(b-a,axis=1).mean())
+                extent=max(1.,float(np.linalg.norm(np.ptp(a,axis=0))))
+                if drift>extent*.035:
+                    item.update(line_call_status='camera_geometry_unstable',needs_review=True)
+                    calls.append(item);continue
+                fraction=(f-keys[index])/(keys[index+1]-keys[index])
+                corners=a+(b-a)*fraction
+                target=np.float32([[0,COURT_L],[COURT_W,COURT_L],[COURT_W,0],[0,0]])
+                both_manual=snapshot['source']==following['source']=='confirmed_calibration'
+                if not both_manual:
+                    snapshot=dict(snapshot,H=cv2.getPerspectiveTransform(corners,target).tolist(),
+                                  source='automatic_white_lines',fit_rms_cm=None,
+                                  uncertainty_m=max(snapshot.get('uncertainty_m',.06),following.get('uncertainty_m',.06)))
+        h=CourtHomography(snapshot['H'])
+        xy=h.image_to_court([item['image_xy']])[0]
+        if not np.isfinite(xy).all():
+            item.update(line_call_status='invalid_projection',needs_review=True)
+            calls.append(item);continue
+        x,y=map(float,xy)
+        uncertainty=max(.02,float(snapshot.get('uncertainty_m',.06)))
+        pixel_error=float(item.get('image_uncertainty_px',0))
+        if pixel_error>0:
+            px,py=item['image_xy']
+            neighbourhood=h.image_to_court([[px-pixel_error,py],[px+pixel_error,py],[px,py-pixel_error],[px,py+pixel_error]])
+            uncertainty=max(uncertainty,float(np.linalg.norm(neighbourhood-xy,axis=1).max()))
+        if snapshot.get('scope','near')=='near' and y>NET_Y+uncertainty:
+            item.update(court_scope='far',line_call_status='outside_near_half')
+            calls.append(item);continue
+        item.update(court_scope='near' if y<=NET_Y else 'far',court_xy=[round(x,3),round(y,3)],
+                    projection_source=snapshot['source'],uncertainty_m=round(uncertainty,3))
+        reason='weak_projection_precision' if uncertainty>.20 else None
+        if abs(x)>COURT_W*2 or y<-COURT_L/2:
+            reason='outside_projection_range'
+        # A 2D turn, even with all frames measured, is not ground proof.
+        if item.get('ground_contact') not in (('confirmed','estimated') if automatic else ('confirmed',)):
+            item.update(line_call_status='ground_unconfirmed',needs_review=True,
+                        line_call_reason='uncertain_ground_contact')
+            calls.append(item);continue
+        fit_error=snapshot.get('fit_rms_cm')
+        if fit_error is not None and (not np.isfinite(float(fit_error)) or float(fit_error)>court_cfg.get('max_calibration_rms_cm',4.)):
+            reason='calibration_fit_error'
+        # A ball changing direction high against a nearby player's body can
+        # be a strike/occlusion; its image centre is not a ground contact.
+        nearest=bisect.bisect_left(player_keys,round(f))
+        options=[player_keys[i] for i in (nearest-1,nearest) if 0<=i<len(player_keys)]
+        pk=min(options,key=lambda k:abs(k-f)) if options else None
+        if item.get('ground_evidence')!='user_confirmed' and pk is not None and abs(pk-f)<=2:
+            bx,by=item['image_xy']
+            for p in players[pk]:
+                a,b,c,d=p['bbox'];height=max(1,d-b);width=max(1,c-a)
+                if a-width*.3<=bx<=c+width*.3 and b-height*.2<=by<d-height*.3:
+                    reason='possible_airborne_or_player_contact';break
+        # Only a verified ground contact footprint can extend beyond a point.
+        # The apparent radius of an airborne ball cannot make a line call IN.
+        radius=max(0.,float(item.get('contact_radius_m',0.)))
+        info=line_call(xy,radius,max(court_cfg['close_band_m'],uncertainty))
+        item.update(info)
+        if automatic:item['spatial_verdict']=info['verdict']
+        shot_kind=item.get('shot_kind') or ('rally' if automatic else 'unknown')
+        legal=landing_rule(xy,shot_kind,item.get('target_half'),item.get('target_column'),uncertainty,radius)
+        if automatic:
+            nominal=landing_rule(xy,shot_kind,item.get('target_half'),item.get('target_column'),0,radius)
+            if nominal['verdict']=='REVIEW':
+                nominal=landing_rule(xy,'rally',uncertainty=0,contact_radius=radius)
+                reason=reason or 'serve_target_unknown'
+            if legal['verdict']=='REVIEW':reason=reason or legal['reason']
+            legal=nominal
+            hitter=item.get('hitter_court_xy')
+            if item.get('first_landing') and hitter is not None and (hitter[1]<NET_Y)==(y<NET_Y) and legal['verdict']=='IN':
+                legal=dict(verdict='OUT',reason='ball_landed_on_hitter_side',rule='10.C.2')
+        item.update(verdict=legal['verdict'],rule=legal['rule'],rule_reason=legal['reason'],
+                    rule_scope='boundary_only' if shot_kind=='unknown' else 'serve_landing' if shot_kind=='serve' else 'rally_boundary')
+        if legal['verdict']=='REVIEW':reason=legal['reason']
+        if info['close_call'] or abs(y-NET_Y)<uncertainty:
+            reason=reason or 'close_to_line_or_scope_boundary'
+        item['line_call_status']='estimated' if snapshot['source']=='automatic_white_lines' else 'calibrated'
+        item['line_call_confidence']='estimated' if snapshot['source']=='automatic_white_lines' else 'calibrated'
+        if item.get('ground_contact')=='rejected':
+            item.pop('verdict',None)
+        elif reason:
+            item.update(needs_review=True,line_call_reason=reason)
+            if not automatic or snapshot.get('view')=='side':item['verdict']='REVIEW'
+            if automatic and snapshot.get('view')=='side':item['spatial_verdict']='REVIEW'
+        else:
+            item['needs_review']=automatic and (item.get('ground_contact')=='estimated' or bool(item.get('serve_inferred')))
+        calls.append(item)
+    return calls

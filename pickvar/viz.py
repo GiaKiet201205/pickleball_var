@@ -10,8 +10,29 @@ SKELETON = [(5, 6), (5, 7), (7, 9), (6, 8), (8, 10), (5, 11), (6, 12), (11, 12),
 STATE_COLOR = {"det": (0, 255, 255), "interp": (255, 160, 0), "pred": (160, 160, 160)}
 
 
+def draw_ball_trail(img, points):
+    """Thin fading measured history, leaving the latest real ball unobscured."""
+    valid=[]
+    for point in reversed(points):
+        if point.get('state')!='det':break
+        if valid and (valid[-1]['f']-point['f']!=1 or valid[-1]['seg']!=point['seg']):break
+        valid.append(point)
+    valid.reverse()
+    for i in range(1,len(valid)-1):
+        a,b=valid[i-1],valid[i]
+        x1,y1=round(a['x']),round(a['y']);x2,y2=round(b['x']),round(b['y'])
+        left,top=max(0,min(x1,x2)-2),max(0,min(y1,y2)-2)
+        right,bottom=min(img.shape[1],max(x1,x2)+3),min(img.shape[0],max(y1,y2)+3)
+        if right<=left or bottom<=top:continue
+        roi=img[top:bottom,left:right];layer=roi.copy()
+        cv2.line(layer,(x1-left,y1-top),(x2-left,y2-top),(194,227,66),1,cv2.LINE_AA)
+        alpha=.08+.6*i/len(valid)
+        cv2.addWeighted(layer,alpha,roi,1-alpha,0,dst=roi)
+
+
 class Overlay:
-    def __init__(self, result: dict, H: CourtHomography | None = None, trail=25, event_hold=45):
+    def __init__(self, result: dict, H: CourtHomography | None = None, trail=None, event_hold=45):
+        if trail is None:trail=max(2,round(result.get('meta',{}).get('fps',30)*.28))
         self.res, self.H, self.trail, self.hold = result, H, trail, event_hold
         self.ball = {b["f"]: b for b in result["ball"]}
         self.players = {int(k): v for k, v in result["players"].items()}
@@ -39,19 +60,16 @@ class Overlay:
                         if p["kpts"][idx][2] > .3:
                             cv2.circle(img, tuple(map(int, p["kpts"][idx][:2])), 6, (0, 0, 255), -1)
         # đường bay
-        pts = [(self.ball[g]["x"], self.ball[g]["y"], self.ball[g]["state"]) for g in range(f - self.trail, f + 1) if g in self.ball]
-        for a, b in zip(pts[:-1], pts[1:]):
-            cv2.line(img, (int(a[0]), int(a[1])), (int(b[0]), int(b[1])), STATE_COLOR.get(b[2], (0, 255, 255)), 2, cv2.LINE_AA)
         if f in self.ball:
-            cv2.circle(img, (int(self.ball[f]["x"]), int(self.ball[f]["y"])), 8, (0, 255, 0), 2)
+            draw_ball_trail(img,[self.ball[g] for g in range(f-self.trail,f+1) if g in self.ball])
         # sự kiện
         y = 30
         for ev in self.events:
             if 0 <= f - ev["frame"] <= self.hold:
                 if ev["type"] == "bounce":
+                    if ev.get('ground_contact')!='confirmed':continue
                     v = ev.get("verdict", "?")
                     col = (0, 200, 0) if v == "IN" else (0, 0, 255) if v == "OUT" else (200, 200, 200)
-                    cv2.circle(img, tuple(map(int, ev["image_xy"])), 14, col, 3)
                     txt = f"BOUNCE {v}" + (" (close)" if ev.get("close_call") else "")
                 elif ev["type"] == "hit":
                     txt, col = f"HIT P{ev['player_id']}", (255, 200, 0)

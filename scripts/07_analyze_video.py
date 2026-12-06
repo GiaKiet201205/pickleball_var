@@ -27,7 +27,9 @@ def main():
     ap.add_argument("--device", default="")
     ap.add_argument("--save-video", action="store_true", help="xuất video có overlay (outputs/<name>/<cam>_annotated.mp4)")
     ap.add_argument("--sqlite", action="store_true", help="lưu chuỗi toạ độ vào SQLite")
+    ap.add_argument('--reuse-calibration', action='store_true', help='Chỉ dùng khi video cùng camera/sân đã hiệu chuẩn')
     a = ap.parse_args()
+    cfg['analyze']['reuse_calibration'] = a.reuse_calibration
     if not (a.side or a.top):
         raise SystemExit("Cần ít nhất --side hoặc --top")
 
@@ -45,7 +47,7 @@ def main():
         bar.close()
         result["cams"][cam] = r
         cal = path_of(cfg, "calibration") / f"{cam}.json"
-        Hs[cam] = CourtHomography.load(cal) if cal.exists() else None
+        Hs[cam] = CourtHomography.load(cal) if r['meta']['calibrated'] and cal.exists() else None
         nb = sum(e["type"] == "bounce" for e in r["events"])
         print(f"    bóng: {len(r['ball'])} frame | bounce: {nb} | hit: {sum(e['type']=='hit' for e in r['events'])} | nghi lỗi kitchen: {sum(e['type']=='foot_fault_candidate' for e in r['events'])}")
     if "side" in result["cams"] and "top" in result["cams"]:

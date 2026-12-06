@@ -1,0 +1,119 @@
+{
+  "video": "data/videos/top/Drone’s Eye View of Pickleball! #greatlob #hawaiipickleball [lJ5zIcvMdxI].webm",
+  "scene": "hawaii_drone",
+  "used_for_weight_training": false,
+  "used_for_algorithm_debugging": true,
+  "note": "Reviewed human bodies, excluding cast shadows. Frame 0 has only three identifiable bodies; frame 480 includes a cropped player.",
+  "frames": [
+    {
+      "frame": 0,
+      "boxes": [
+        [
+          96,
+          1074,
+          178,
+          1158
+        ],
+        [
+          452,
+          1130,
+          530,
+          1214
+        ],
+        [
+          456,
+          154,
+          506,
+          263
+        ]
+      ]
+    },
+    {
+      "frame": 150,
+      "boxes": [
+        [
+          210,
+          156,
+          266,
+          259
+        ],
+        [
+          380,
+          365,
+          458,
+          439
+        ],
+        [
+          165,
+          1026,
+          228,
+          1106
+        ],
+        [
+          448,
+          1050,
+          518,
+          1115
+        ]
+      ]
+    },
+    {
+      "frame": 330,
+      "boxes": [
+        [
+          201,
+          91,
+          291,
+          211
+        ],
+        [
+          402,
+          316,
+          492,
+          394
+        ],
+        [
+          381,
+          782,
+          475,
+          843
+        ],
+        [
+          122,
+          793,
+          196,
+          872
+        ]
+      ]
+    },
+    {
+      "frame": 480,
+      "boxes": [
+        [
+          71,
+          322,
+          154,
+          420
+        ],
+        [
+          388,
+          305,
+          461,
+          390
+        ],
+        [
+          326,
+          910,
+          393,
+          995
+        ],
+        [
+          124,
+          1244,
+          196,
+          1280
+        ]
+      ]
+    }
+  ]
+}

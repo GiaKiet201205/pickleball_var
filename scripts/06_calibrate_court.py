@@ -17,6 +17,7 @@ import numpy as np
 from pickvar.config import load_config, path_of, ensure_dirs
 from pickvar.court import LANDMARKS, fit_homography, draw_court_on_image, render_court_map
 from pickvar.video_io import list_videos
+from pickvar.calibration_registry import register_calibration
 
 WIN = "Calibrate: click landmark (s=skip u=undo ENTER=compute q=quit)"
 
@@ -96,6 +97,8 @@ def main():
                     out = path_of(cfg, "calibration")
                     ch_.meta = {"cam": a.cam, "image_size": [W0, H0], "rms_cm": float(np.sqrt((err ** 2).mean())), "max_cm": float(err.max()),
                                 "points": [{"id": LANDMARKS[i]["id"], "name": LANDMARKS[i]["name"], "image": [x, y], "court": list(LANDMARKS[i]["xy"])} for i, x, y in pts]}
+                    if not a.image:
+                        register_calibration(ch_, vp, a.cam, [W0,H0], out, a.frame)
                     ch_.save(out / f"{a.cam}.json"); cv2.imwrite(str(out / f"{a.cam}_overlay.png"), prev)
                     print(f"\nĐã lưu {out / (a.cam + '.json')}"); cv2.destroyAllWindows(); return
                 if kk in ("n", "q"):

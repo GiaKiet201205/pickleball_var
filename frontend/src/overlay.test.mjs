@@ -1,0 +1,94 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { annotationAt, ballTrail } from './overlay.mjs';
+const frames = Array.from({length: 60}, (_, f) => ({frame: f, time: f/60, fps: 60, ball: [f*30, 0]}));
+test('fast ball uses decoded frame time without a 10 Hz hold', () => {
+  for (const frame of frames) assert.equal(annotationAt(frames,frame.time).ball[0],frame.frame*30);
+});
+test('missing annotations do not leave a stale ball or predict beyond analysis', () => {
+  assert.equal(annotationAt([], 0), null);
+  assert.equal(annotationAt([frames[0],frames[6]], .05), null);
+  assert.equal(annotationAt(frames, 2), null);
+});
+test('seeking backwards selects the correct frame', () => {
+  assert.equal(annotationAt(frames, .5).frame, 30);
+  assert.equal(annotationAt(frames, .1).frame, 6);
+});
+test('a frame is kept until its presentation interval ends, including paused seeks', () => {
+  assert.equal(annotationAt(frames, .015).frame, 0);
+  assert.equal(annotationAt(frames, .515).frame, 30);
+  assert.equal(annotationAt(frames, .516666667).frame, 31);
+});
+test('variable frame timestamps choose the containing interval instead of a future point', () => {
+  const pts = [{time:0,fps:30,frame:0},{time:.033,fps:30,frame:1},{time:.067,fps:30,frame:2}];
+  assert.equal(annotationAt(pts,.060).frame,1);
+  assert.equal(annotationAt(pts,.067).frame,2);
+  assert.equal(annotationAt(pts,-.1),null);
+});
+test('consecutive variable-rate frames remain selected for their actual presentation interval',()=>{
+  const pts=[{frame:0,time:0,fps:30},{frame:1,time:.08,fps:30},{frame:2,time:.11,fps:30}];
+  assert.equal(annotationAt(pts,.07).frame,0);
+  assert.equal(annotationAt(pts,.09).frame,1);
+  assert.equal(annotationAt([pts[0],pts[2]],.07),null);
+});
+
+test('trail uses only recent past measurements and follows backwards seeks', () => {
+  const trail=ballTrail(frames,.5);
+  assert.equal(trail.at(-1).frame,30);
+  assert.ok(trail[0].time>=.5-.28);
+  assert.equal(ballTrail(frames,.1).at(-1).frame,6);
+});
+test('trail breaks at occlusion and segment changes rather than drawing an invented flight', () => {
+  const points=frames.map(p=>({...p,ball_seg:1,ball_state:'det'}));
+  points[28].ball=null;
+  assert.deepEqual(ballTrail(points,.5).map(p=>p.frame),[29,30]);
+  assert.deepEqual(ballTrail(points,28/60),[]);
+  points[30].ball_seg=2;
+  assert.deepEqual(ballTrail(points,.5).map(p=>p.frame),[30]);
+  assert.deepEqual(ballTrail(points,2),[]);
+});
+
+const {peopleAnnotationAt}=await import('./overlay.mjs');
+const streamPerson={time:2,transport:'frames',players:[{id:'P1'}]};
+assert.equal(annotationAt([streamPerson],2.3),null);
+assert.equal(peopleAnnotationAt([streamPerson],2.3),streamPerson);
+assert.equal(peopleAnnotationAt([streamPerson],2.7),null);
+assert.equal(peopleAnnotationAt([{...streamPerson,primary_view:{accepted:false}}],2.1),null);
+
+const {visibleLineCall,stampEventArrivals}=await import('./overlay.mjs');
+test('live trail draws measured history despite inference delay, with no forecast',()=>{
+ const samples=Array.from({length:8},(_,i)=>({time:i*.1,transport:'frames',sample_fps:10,ball:[i*10,4],ball_state:'det',ball_seg:1}));
+ assert.equal(ballTrail(samples,.78).length,4);
+ assert.deepEqual(ballTrail(samples,.91),[]);
+ assert.deepEqual(ballTrail(samples,1.3),[]);
+ samples[5].ball=null;
+ assert.deepEqual(ballTrail(samples,.78).map(p=>Math.round(p.time*10)),[6,7]);
+});
+test('late IN OUT remains visible from arrival but replays use actual landing time',()=>{
+ const history=new Map(),call={type:'bounce',t:2,ground_time:2,ground_contact:'estimated',verdict:'IN'};
+ const [event]=stampEventArrivals([call],history,2.8,3);
+ assert.equal(visibleLineCall([event],3.4,{live:true,epoch:3}),event);
+ assert.equal(visibleLineCall([event],3.4,{live:false}),null);
+ assert.equal(visibleLineCall([event],3.4,{live:true,epoch:4}),null);
+ assert.equal(visibleLineCall([event],1.9,{live:true,epoch:3}),null);
+ assert.equal(stampEventArrivals([call],history,3.5,3)[0].display_received_time,2.8);
+ assert.equal(visibleLineCall([{...event,ground_contact:'rejected'}],2.9,{live:true,epoch:3}),null);
+});
+
+const {liveLandingDisplays}=await import('./overlay.mjs');
+test('qualified live badge lasts long enough to read, but yields to a racket contact',()=>{
+ const history=new Map(),call={type:'bounce',t:2,ground_contact:'estimated',verdict:'IN',image_xy:[100,100]};
+ stampEventArrivals([call],history,2.5,0);
+ assert.equal(liveLandingDisplays([],history,3,0).length,1);
+ assert.equal(liveLandingDisplays([],history,3.8,0).length,0);
+ assert.equal(liveLandingDisplays([],history,3,1).length,0);
+ assert.equal(liveLandingDisplays([{type:'hit',t:2.05,image_xy:[101,100]}],history,3,0).length,0);
+});
+
+const {mergeLandingDisplays}=await import('./overlay.mjs');
+test('court panel and video share held live calls without duplicating a landing',()=>{
+ const call={type:'bounce',t:2,ground_time:2,scene_id:1,verdict:'IN'};
+ assert.equal(mergeLandingDisplays([], [call]).length,1);
+ assert.equal(mergeLandingDisplays([call],[{...call,t:2.05,ground_time:2.05}]).length,1);
+ assert.equal(mergeLandingDisplays([call],[{...call,t:3,ground_time:3}]).length,2);
+});

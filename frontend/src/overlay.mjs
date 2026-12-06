@@ -1,0 +1,98 @@
+// A frame remains on screen from its PTS until the next frame's PTS.
+// Nearest-neighbour selection can draw the NEXT frame before it is displayed.
+export function annotationAt(annotations, time) {
+  if (!annotations.length || !Number.isFinite(time)) return null;
+  const epsilon = 1e-5;
+  let low = 0, high = annotations.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (annotations[middle].time <= time + epsilon) low = middle + 1;
+    else high = middle;
+  }
+  const index = low - 1;
+  if (index < 0) return null;
+  const selected = annotations[index];
+  const next=annotations[index+1];
+  const duration = selected.transport==='frames' ? Math.min(.2,next ? next.time-selected.time : .2) : next && next.frame===selected.frame+1 ? next.time-selected.time : 1 / (selected.fps || 30);
+  // A missing interval must not leave an old ring on screen.
+  if (time - selected.time >= duration + .002) return null;
+  return selected;
+}
+
+// Only measured history from this rally; seeking and missing detections cannot
+// join unrelated positions or extend a guessed flight across an occlusion.
+export function ballTrail(annotations, time, duration = .28) {
+  let low=0,high=annotations.length;
+  while(low<high){const mid=(low+high)>>>1;if(annotations[mid].time<=time+1e-5)low=mid+1;else high=mid;}
+  let index=low-1;
+  const latest=annotations[index];
+  if(latest?.primary_view?.accepted===false)return [];
+  const streaming=latest?.transport==='frames';
+  if(streaming){
+    duration=Math.max(duration,.35);
+    // Keep measured history visible while the next inference arrives. It is
+    // a fading past trail, never a prediction of the current ball position.
+    while(index>=0 && !annotations[index].ball && time-annotations[index].time<.2)index--;
+  }
+  const current=streaming ? annotations[index] : annotationAt(annotations,time);
+  if(!current?.ball || current.ball_state && current.ball_state!=='det' || streaming && time-current.time>.2)return [];
+  low=index+1;
+  const points=[];
+  let previous=current;
+  for (let i=low-1;i>=0 && points.length<24;i--) {
+    const item=annotations[i];
+    if (current.time-item.time>duration || !item.ball ||
+        item.ball_state && item.ball_state!=='det' ||
+        item.ball_seg!==current.ball_seg || previous.time-item.time>(item.transport==='frames' ? Math.min(.2,1.6/(item.sample_fps || 30)) : 1.6/(item.fps || 30))) break;
+    points.push(item);
+    previous=item;
+  }
+  return points.reverse();
+}
+
+// Player identity may survive a brief detector miss. Ball positions never use
+// this hold: their validity remains tied to the measured source timestamp.
+export function peopleAnnotationAt(annotations,time) {
+  let low=0,high=annotations.length;
+  while(low<high){const mid=(low+high)>>>1;if(annotations[mid].time<=time+1e-5)low=mid+1;else high=mid;}
+  const item=annotations[low-1];
+  if(!item || item.primary_view?.accepted===false)return null;
+  if(item.transport!=='frames')return annotationAt(annotations,time);
+  return time-item.time<=.6 ? item : null;
+}
+
+
+export function stampEventArrivals(events,history,mediaTime,epoch) {
+  return events.map(event=>{
+    const bucket=Math.round(event.t*10),prefix=`${epoch}:${event.type}:${event.player_label || ''}:`;
+    let seen;
+    for(let offset=-2;offset<=2;offset++){
+      const old=history.get(prefix+(bucket+offset));
+      if(old && Math.abs(old.t-event.t)<.15 && (!seen || Math.abs(old.t-event.t)<Math.abs(seen.t-event.t)))seen=old;
+    }
+    if(!seen){seen={...event,display_received_time:mediaTime,display_epoch:epoch};history.set(prefix+bucket,seen);}
+    Object.assign(seen,event);
+    return {...event,display_received_time:seen.display_received_time,display_epoch:epoch};
+  });
+}
+
+export function visibleLineCall(events,time,{live=false,epoch}={}) {
+  const eligible=events.filter(e=>e.type==='bounce' && ['confirmed','estimated'].includes(e.ground_contact) && e.verdict && time>=(e.ground_time??e.t));
+  return eligible.filter(e=>{
+    const actual=e.ground_time??e.t;
+    const receipt=live && e.display_epoch===epoch ? e.display_received_time : null;
+    return time-actual<1.2 || (Number.isFinite(receipt) && time>=receipt && time-receipt<1.2);
+  }).sort((a,b)=>(b.ground_time??b.t)-(a.ground_time??a.t))[0] || null;
+}
+
+
+export function liveLandingDisplays(events,history,time,epoch) {
+  const calls=Array.from(history.values()).filter(e=>e.type==='bounce' && e.verdict && ['confirmed','estimated'].includes(e.ground_contact) && e.display_epoch===epoch && time>=e.display_received_time && time-e.display_received_time<1.2);
+  return calls.filter(e=>e.ground_contact==='confirmed' || !events.some(hit=>hit.type==='hit' && Math.abs(hit.t-e.t)<.18 && hit.image_xy && e.image_xy && Math.hypot(hit.image_xy[0]-e.image_xy[0],hit.image_xy[1]-e.image_xy[1])<30));
+}
+
+export function mergeLandingDisplays(events,recent) {
+  const result=events.slice();
+  for(const call of recent)if(!result.some(e=>e.scene_id===call.scene_id && Math.abs((e.ground_time??e.t)-(call.ground_time??call.t))<.15))result.push(call);
+  return result.sort((a,b)=>(a.ground_time??a.t)-(b.ground_time??b.t));
+}

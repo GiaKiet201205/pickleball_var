@@ -22,6 +22,7 @@ def main():
     ap.add_argument("--workers", type=int, default=t["workers"])
     ap.add_argument("--name", default="ball")
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--output-model",default="models/ball_best.pt",help="Đích checkpoint; dùng models/ball_side_primary.pt để giữ nguyên model Top")
     a = ap.parse_args()
 
     from ultralytics import YOLO
@@ -39,8 +40,8 @@ def main():
         model.train(**kw)
     best = runs / a.name / "weights" / "best.pt"
     if best.exists():
-        dst = path_of(cfg, "models") / "ball_best.pt"
-        dst.parent.mkdir(exist_ok=True)
+        dst = resolve(a.output_model)
+        dst.parent.mkdir(parents=True,exist_ok=True)
         shutil.copy2(best, dst)
         print(f"\nĐã lưu model: {dst}\nBước tiếp:  python scripts/06_calibrate_court.py --cam top")
 

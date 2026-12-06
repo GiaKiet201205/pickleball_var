@@ -53,13 +53,40 @@ train:
 
 # ---------- 5. Phân tích video (VAR) ----------
 analyze:
-  ball_model: models/ball_best.pt     # chưa có thì tự dùng yolo11s COCO 'sports ball' để chạy thử
+  reuse_identical_frames: true # Tái dùng model khi ảnh giống hệt từng pixel; vẫn giữ đủ timestamp/khung
+  side_court_scope: near     # Side chỉ nửa sân gần; Top luôn toàn sân
+  side_primary_view_only: true # Chỉ góc toàn cảnh chính từ cuối sân; bỏ cận cảnh/camera ngang lưới
+  auto_camera_view: true     # Correct camera choice only with consistent court geometry from several frames
+  verify_ground_contacts: true # Never promote a 2D turn alone to a ground-contact decision
+  automatic_near_court: true # Side: đọc vạch sân, chỉ xét bóng chạm đất ở nửa sân gần camera
+  device: ""                # tự chọn GPU nếu CUDA dùng được; "cpu" để ép CPU
+  cpu_threads: 4            # tránh quá nhiều luồng CPU tranh tài nguyên
+  side_ball_model: models/ball_side_primary.pt # Chỉ dùng khi đã có model Side được train riêng; giữ model Top
+  ball_model: models/ball_best.pt
+  ball_background_filter: true # loại điểm nhận nhầm trên logo/nền đứng yên của chính video
+  ball_local_recovery: true # tìm lại trong vùng chuyển động khi lượt quét toàn ảnh hụt bóng
   ball_conf: 0.15
   ball_imgsz: 1536
-  pose_model: yolo11n-pose.pt         # có thể đổi yolo11s-pose.pt cho chính xác hơn
+  paddle_model: models/paddle_best.pt # segmentation, class paddle_face; trajectory fallback can work without visible faces
+  paddle_imgsz: 1280
+  paddle_local_recovery: true # quét cận vùng người khi bóng tới gần nhưng hụt vợt
+  paddle_conf: 0.35
+  pose_model: yolo11s-pose.pt       # đổi từ n -> s để bắt người ở xa và sau lưới chuẩn hơn
   pose_imgsz: 960
-  pose_conf: 0.4
-  pose_stride: 1                      # 1 = pose mọi frame; 2 = mỗi 2 frame (nhanh hơn)
+  pose_conf: 0.5                    # tăng từ 0.4 -> 0.5 để giảm bắt nhầm người/vật ở nền
+  pose_stride: 2                    # đổi từ 1 -> 2 để quét nhanh gấp đôi                    # 1 = pose mọi frame; 2 = mỗi 2 frame (nhanh hơn)
+  player:
+    person_model: yolo11m.pt # nhận diện người tổng quát cho video/sân chưa gặp
+    person_imgsz: 960
+    top_player_model: models/player_top_best.pt # model riêng đã train từ nhãn top được kiểm tra
+    top_imgsz: 640           # khớp kích thước train của model chuyên góc trên cao
+    player_conf: 0.15        # detection yếu chỉ nối với ID đã có
+    player_new_conf: 0.30    # ngưỡng tạo ID mới để hạn chế nhiễu
+    min_box_h: 12            # người ở góc trên cao có bbox thấp/rộng
+    max_missed: 30           # giữ ID qua khoảng hụt dài hơn khi bám được chuyển động
+    hold_missed: 2           # giữ vị trí cuối tối đa 2 lần quét khi optical flow hụt ngắn
+    topdown_tiles: true     # quét thêm 2 vùng chồng lấn để bắt người nhỏ (tốn thêm thời gian)
+    background_recovery: false # tránh dùng chuyển động/bóng đổ làm nguồn khởi tạo người
   tracker:
     gate_px: 80              # bán kính cổng liên kết detection với dự đoán Kalman
     max_missed: 10           # mất bóng quá N frame thì bỏ track
@@ -78,8 +105,11 @@ analyze:
     hit_min_angle: 30        # độ - đổi hướng đột ngột
     hit_accel_ratio: 1.6     # tốc độ sau/trước
     hit_min_speed: 3.0       # px/frame
+    infer_unseen_hits: true  # Measured flight reversal + unique nearby player, even without a visible paddle.
+    hit_max_occlusion_s: 0.45 # Fit supported flight legs across brief ball loss; require stable owner on both sides.
     hit_radius_scale: 0.45   # bán kính tìm cổ tay quanh bóng = scale * cạnh lớn bbox người
   court:
+    max_calibration_rms_cm: 4.0 # ngưỡng kiểm tra nội bộ: fit mốc sai nhiều thì chưa ra IN/OUT
     contact_radius_m: 0.02   # bán kính vết chạm của bóng trên sân (bóng liếm vạch vẫn tính IN)
     close_band_m: 0.04       # |khoảng cách tới vạch| < ngưỡng này -> đánh dấu "sát vạch" cho trọng tài
     foot_margin_m: 0.10      # nới vùng kitchen khi kiểm tra chân (bù mũi giày so với cổ chân)

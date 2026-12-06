@@ -1,81 +1,330 @@
 """Pipeline phân tích 1 video: phát hiện bóng -> Kalman -> pose -> sự kiện (nảy / chạm / lỗi chân)."""
 from __future__ import annotations
+import os
+import time
+from collections import defaultdict, Counter
 from pathlib import Path
 
 import cv2
 
 from .config import ROOT, resolve
+from .calibration_registry import find_calibration
 from .court import COURT_L, COURT_W, CourtHomography
 from .detectors import BallDetector, PoseTracker
 from .events import compute_events
+from .near_court import NearCourtTracker, apply_near_half_calls
+from .paddles import PaddleDetector, attach_paddles
 from .tracker import BallTracker, finalize_track
 from .video_io import video_info
+from .frame_cache import ExactFrameCache
+from .camera_view import resolve_camera
+from .primary_view import PrimaryViewGate,restrict_events_to_scenes
+from .ground_contact import verify_ground_contacts,ball_shadow,ball_blur_axis,shadow_landings
+from .automatic_calls import estimate_floor_contacts,infer_shot_context,apply_play_faults,consolidate_floor_contacts,fitted_side_landings
 
 
-def _add_court_feet(persons, H):
-    keep = []
+def _add_court_feet(persons, H, max_per_side: int = 2, view="side"):
+    if H is None:
+        return persons
+
+    near_side, far_side = [], []
     for p in persons:
         ank = []
         for idx in (15, 16):
             x, y, c = p["kpts"][idx]
-            ank.append(H.image_to_court([[x, y]])[0].tolist() if (c >= 0.3 and H is not None) else None)
+            ank.append(H.image_to_court([[x, y]])[0].tolist() if c >= 0.3 else None)
         p["ankles_court"] = ank
         valid = [a for a in ank if a is not None]
-        if H is not None and valid:  # loại khán giả/trọng tài đứng xa sân
-            mx = sum(a[0] for a in valid) / len(valid)
-            my = sum(a[1] for a in valid) / len(valid)
-            if not (-1.5 <= mx <= COURT_W + 1.5 and -3.0 <= my <= COURT_L + 3.0):
-                continue
-        keep.append(p)
-    return keep
+
+        # Nếu mắt cá chân bị lưới che -> fallback sang điểm giữa cạnh dưới bbox
+        if not valid:
+            x1, y1, x2, y2 = p["bbox"]
+            y = (y1 + y2) / 2 if view == "topdown" else y2
+            fb = H.image_to_court([[(x1 + x2) / 2, y]])[0].tolist()
+            if all(float('-inf') < value < float('inf') for value in fb):
+                valid = [fb]
+
+        if not valid:
+            continue  # Loại bỏ người không có vị trí hợp lệ trên sân
+
+        mx = sum(a[0] for a in valid) / len(valid)
+        my = sum(a[1] for a in valid) / len(valid)
+        p["court_xy"] = [mx, my]
+        margin_x, margin_y = (3.0, 4.5) if view == 'topdown' else (1.5, 3.0)
+        if not (-margin_x <= mx <= COURT_W + margin_x and -margin_y <= my <= COURT_L + margin_y):
+            continue  # Loại bỏ khán giả / trọng tài đứng ngoài sân
+
+        score = (p.get('state') != 'pred', p.get('conf', 1.0))
+        (near_side if my < COURT_L / 2 else far_side).append((score, p))
+
+    near_side.sort(key=lambda t: t[0], reverse=True)
+    far_side.sort(key=lambda t: t[0], reverse=True)
+    if view == 'topdown':
+        # A player can chase a ball around the net into the other image half.
+        # Team membership must not impose a per-half visibility quota.
+        candidates = sorted(near_side + far_side, key=lambda t: t[0], reverse=True)
+        return [p for _, p in candidates[:max_per_side * 2]]
+    return [p for _, p in near_side[:max_per_side]] + [p for _, p in far_side[:max_per_side]]
+
+
+def _write_live_preview(frame, ball, persons, f, n, preview_path: Path, history=()):
+    vis = frame.copy()
+    for p in persons:
+        x1, y1, x2, y2 = [int(v) for v in p["bbox"]]
+        cv2.rectangle(vis, (x1, y1), (x2, y2), (0, 220, 0), 2)
+        cv2.putText(vis, f"ID {p['id']}", (x1, max(20, y1 - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 220, 0), 2)
+    if ball and ball.get('state') == 'det':
+        from .viz import draw_ball_trail
+        draw_ball_trail(vis,history)
+    cv2.putText(vis, f"Frame {f}/{n}", (16, 36),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
+    preview_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = preview_path.with_suffix(".tmp.jpg")
+    cv2.imwrite(str(tmp), vis, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+    os.replace(tmp, preview_path)
 
 
 def analyze_camera(video, cam, cfg, calib_path=None, ball_model=None, use_pose=True,
-                   max_frames=0, device=None, progress=None, on_frame=None) -> dict:
+                   max_frames=0, device=None, progress=None, on_frame=None,start_frame=0,check_cancelled=None) -> dict:
+    check=check_cancelled or (lambda:None)
+    check()
+    started = time.perf_counter()
+    timing = defaultdict(float)
+    observations = Counter()
     video = Path(video)
     acfg = cfg["analyze"]
+    device = device if device is not None else acfg.get('device') or None
+    import torch
+    if device == 'cpu' or not torch.cuda.is_available():
+        torch.set_num_threads(max(1, int(acfg.get('cpu_threads', 4))))
+    requested_cam=cam
+    if video.is_file() and (cam=='auto' or acfg.get('auto_camera_view',True)):
+        cam,view_selection=resolve_camera(video,cam)
+    else:
+        cam=cam if cam in cfg['cameras'] else 'side'
+        view_selection={'requested':requested_cam,'effective':cam,'corrected':False,
+                        'evidence':'manual' if requested_cam!='auto' else 'unresolved'}
     view = cfg["cameras"][cam]["view"]
     info = video_info(video)
     fps = info["fps"]
+    start_frame=max(0,int(start_frame))
+    info['camera_selection']=view_selection
+    info['effective_camera']=cam
     H = None
+    calib_path_explicit = calib_path is not None
     calib_path = Path(calib_path) if calib_path else resolve(cfg["paths"]["calibration"]) / f"{cam}.json"
-    if calib_path.exists():
+    if not calib_path_explicit:
+        matching = find_calibration(video, cam, [info['width'],info['height']], resolve(cfg['paths']['calibration']))
+        if matching is not None:
+            calib_path, calib_path_explicit = matching, True
+    # An upload is a new scene, even if its resolution matches a saved camera.
+    # The API disables implicit calibration reuse; an explicit path remains trusted.
+    if calib_path.exists() and (acfg.get('reuse_calibration', False) or calib_path_explicit):
         H = CourtHomography.load(calib_path)
     else:
-        print(f"[!] Chưa có hiệu chuẩn sân cho camera '{cam}' ({calib_path.name}) -> sẽ KHÔNG có phán quyết IN/OUT.")
+        if acfg.get('automatic_near_court', True):
+            scope='nửa sân gần' if view=='side' and acfg.get('side_court_scope','near')=='near' else 'toàn sân'
+            print(f"[!] Chưa có hiệu chuẩn thủ công cho '{cam}' -> tự ước tính IN/OUT {scope} khi đọc rõ vạch và điểm nảy.")
+        else:
+            print(f"[!] Video chưa có hiệu chuẩn được xác nhận cho '{cam}' -> nhận diện người vẫn chạy, không phán quyết IN/OUT.")
 
-    detector = BallDetector(resolve(ball_model or acfg["ball_model"]), acfg["ball_imgsz"], acfg["ball_conf"], device)
+    check()
+    selected_ball_model=acfg["ball_model"]
+    side_model=resolve(acfg.get("side_ball_model","models/ball_side_primary.pt"))
+    if view=="side" and side_model.is_file():selected_ball_model=str(side_model)
+    detector = BallDetector(resolve(ball_model or selected_ball_model), acfg["ball_imgsz"], acfg["ball_conf"], device)
+    if view=='side':
+        from .side_ball import SideBallRecovery
+        detector.side_recovery=SideBallRecovery()
     print(f"[{cam}] {detector.note}")
+    if acfg.get('ball_background_filter', True):
+        detector.prepare_video(video, max_frames=max_frames)
+    check()
     tracker = BallTracker(**acfg["tracker"])
-    pose = PoseTracker(acfg["pose_model"], acfg["pose_imgsz"], acfg["pose_conf"], device) if use_pose else None
+    paddle = PaddleDetector(resolve(acfg.get('paddle_model', 'models/paddle_best.pt')),
+                            acfg.get('paddle_imgsz', 1280), acfg.get('paddle_conf', .35), device)
+    info['paddle_status'] = paddle.status
+    pose = PoseTracker(
+        acfg["pose_model"], acfg["pose_imgsz"], acfg["pose_conf"], device,
+        view=view, **acfg.get("player", {}),
+    ) if use_pose else None
+    from .player_identity import PlayerIdentity
+    identity=PlayerIdentity('singles' if acfg.get('player',{}).get('player_count',4)==2 else 'doubles') if pose else None
+    info['stable_player_ids']=identity is not None
+    if pose:
+        paddle.generic_model = getattr(pose, 'det_model', None)
+    if pose and view == 'side' and not acfg.get('side_primary_view_only',True):
+        if start_frame:pose.prepare_video(video,start_frame=start_frame,max_frames=max_frames)
+        else:pose.prepare_video(video, max_frames=max_frames)
+    if pose and view == 'topdown' and acfg.get('player', {}).get('background_recovery', True):
+        from .player_recovery import CourtForeground
+        pose.foreground = CourtForeground.from_video(video, max_frames=max_frames)
 
+    check()
+    preview_path = resolve(cfg["paths"]["outputs"]) / f"_live_{cam}.jpg"
     cap = cv2.VideoCapture(str(video))
-    n = info["n_frames"] if not max_frames else min(max_frames, info["n_frames"])
-    raw, players, f = [], {}, 0
-    while f < n:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        o = tracker.update(f, detector(frame))
-        if o:
-            raw.append(o)
-        persons = []
-        if pose and f % acfg["pose_stride"] == 0:
-            persons = _add_court_feet(pose(frame), H)
+    n = info["n_frames"] if not max_frames else min(start_frame+max_frames, info["n_frames"])
+    if start_frame:cap.set(cv2.CAP_PROP_POS_FRAMES,start_frame)
+    raw, players, last_persons, f = [], {}, [], start_frame
+    ground_observations={}
+    motion_observations={}
+    primary=PrimaryViewGate(fps,view) if view=='side' and acfg.get('side_primary_view_only',True) else None
+    analysis_spans=[];skipped_frames=0
+    previous_time = -1.
+    frame_cache=ExactFrameCache() if acfg.get("reuse_identical_frames",True) else None
+    cached_dets=[];cached_faces=[];pose_unique=None
+    near = NearCourtTracker(fps,H,view,full_court=(view!='side' or acfg.get('side_court_scope','near')=='full')) if acfg.get('automatic_near_court',True) else None
+    try:
+        while f < n:
+            check()
+            ok, frame = cap.read()
+            if not ok:
+                break
+            source_time = float(cap.get(cv2.CAP_PROP_POS_MSEC)) / 1000.
+            info['frame_time'] = source_time if source_time > previous_time else max(f/fps, previous_time + 1/fps)
+            previous_time = info['frame_time']
+            accepted=primary.update(f,frame) if primary is not None else True
+            info['primary_view']=primary.status() if primary is not None else None
+            if primary is not None and primary.changed:
+                tracker.kf=None;tracker.last_measurement=None;tracker.missed=0;tracker._static.clear()
+                if identity:identity.reset_motion()
+                if frame_cache is not None:frame_cache.previous=None
+                pose_unique=None
+                if pose:
+                    pose.tracker.tracks.clear();pose.tracker.previous_gray=None
+                    pose.scene=None;pose._scene_initialized=False;pose._live_external_scene=False
+                last_persons=[]
+                if near is not None:
+                    near.current=None;near.last_refresh=-near.interval
+            if not accepted:
+                skipped_frames+=1
+                info.update(ball_ground_observation=None,ball_motion_observation=None)
+                if near is not None:
+                    near.current=None;near.history[f]=None
+                    info.update(near_court=None,near_court_changed=True,near_court_status=near.status())
+                if on_frame:on_frame(f,None,[],fps,info,H,frame)
+                if progress and f%10==0:progress(f-start_frame,n-start_frame)
+                f+=1;continue
+            scene_id=primary.scene_id if primary is not None else 0
+            if analysis_spans and analysis_spans[-1]['scene_id']==scene_id and analysis_spans[-1]['end']==f-1:
+                analysis_spans[-1]['end']=f
+            else:analysis_spans.append(dict(start=f,end=f,scene_id=scene_id))
+            if near is not None:
+                if primary is not None and primary.last_check==f:
+                    projection,changed=near.update(f,frame,detected=primary.detected)
+                else:projection,changed=near.update(f,frame)
+                info['near_court']=projection
+                info['near_court_changed']=changed
+                info['near_court_status']=near.status()
+            if pose:
+                from .player_scene import PlayerScene,SidePlayerScene
+                # Person filtering and line calls must share the current
+                # validated view, never the previous camera's pre-pass plane.
+                projection=info.get('near_court') if near is not None else None
+                corners=projection.get('corners') if projection else None
+                if corners is None and primary is not None and primary.reference is not None:
+                    corners=primary.reference*[frame.shape[1],frame.shape[0]]
+                if corners is not None:
+                    pose.scene=(SidePlayerScene if view=='side' else PlayerScene)(corners)
+                    pose._scene_initialized=True;pose._live_external_scene=True
+                else:pose._live_external_scene=False
+            duplicate=frame_cache.update(frame) if frame_cache is not None else False
+            if view=='side':
+                detector.side_recovery.corners=pose.scene.corners if pose and pose.scene is not None else (near.current['corners'] if near and near.current else None)
+                detector.side_recovery.people=last_persons
+                if primary is not None and primary.changed:detector.side_recovery.previous=None
+            tick = time.perf_counter()
+            if duplicate:
+                dets=list(cached_dets);observations['identical_frames_reused']+=1
+            else:
+                dets = detector(frame)
+                if acfg.get('ball_local_recovery', True):
+                    dets.extend(detector.recover(frame, tracker, dets))
+                cached_dets=list(dets)
+            timing['ball'] += time.perf_counter()-tick
+            o = tracker.update(f, dets)
+            if o and o.get('state') == 'det':
+                observations['ball_measured_frames'] += 1
+                if acfg.get('verify_ground_contacts',True):
+                    ground_observations[f]=ball_shadow(frame,[o['x'],o['y']])
+                    if view=='side':motion_observations[f]=ball_blur_axis(frame,[o['x'],o['y']])
+            info['ball_ground_observation']=ground_observations.get(f)
+            info['ball_motion_observation']=motion_observations.get(f)
+            if o:
+                o['t'] = info['frame_time']
+                raw.append(o)
+            persons = last_persons
+            if pose and f % acfg["pose_stride"] == 0 and (frame_cache is None or pose_unique!=frame_cache.unique_id):
+                tick = time.perf_counter()
+                persons = _add_court_feet(pose(frame, ball_detections=dets), H, view=view)
+                if identity:
+                    tracked=persons
+                    persons=identity.update(frame,tracked,info['frame_time'])
+                    accepted_ids={p['detector_track_id'] for p in persons}
+                    # An official cannot retain a body-tracker slot merely
+                    # because it overlapped a player leaving the court.
+                    for person in tracked:
+                        if person.get('player_candidate') is False and person['id'] not in accepted_ids:
+                            pose.tracker.tracks.pop(person['id'],None)
+                timing['players'] += time.perf_counter()-tick
+                last_persons = persons
+                pose_unique=frame_cache.unique_id if frame_cache is not None else None
+            # Paddle inference runs on every frame, even when body pose is strided.
+            # Copy the person records so an old frame's paddle is never overwritten.
+            tick = time.perf_counter()
+            if duplicate:paddle_detections=list(cached_faces)
+            else:
+                paddle_detections = paddle(frame)
+                if acfg.get('paddle_local_recovery', True):
+                    paddle_detections.extend(paddle.recover(frame, persons, o, paddle_detections))
+                cached_faces=list(paddle_detections)
+            persons = attach_paddles(persons, paddle_detections)
+            if paddle_detections:
+                observations['paddle_frames'] += 1
+            if any(person.get('paddles') for person in persons):
+                observations['owned_paddle_frames'] += 1
+            timing['paddles'] += time.perf_counter()-tick
             if persons:
                 players[f] = persons
-        if on_frame:
-            on_frame(f, o, persons, fps, info, H, frame)
-        if progress and f % 10 == 0:
-            progress(f, n)
-        f += 1
-    cap.release()
+            if acfg.get('write_preview', True) and f % 5 == 0:
+                _write_live_preview(frame, o, last_persons, f, n, preview_path,raw[-max(3,round(fps*.28)):])
+            if on_frame:
+                tick = time.perf_counter()
+                on_frame(f, o, persons, fps, info, H, frame)
+                timing['live_updates'] += time.perf_counter()-tick
+            if progress and f % 10 == 0:
+                progress(f-start_frame, n-start_frame)
+            f += 1
+    finally:
+        cap.release()
+    check()
 
     ball = finalize_track(raw, acfg["tracker"]["max_interp"], acfg["tracker"]["min_seg_len"])
-    events = compute_events(ball, players, H, fps, view, cfg)
+    events = restrict_events_to_scenes(compute_events(ball, players, H, fps, view, cfg),analysis_spans)
+    if acfg.get('verify_ground_contacts',True):
+        events=verify_ground_contacts(video,events,ball,players,fps,view,ground_observations)
+        events+=restrict_events_to_scenes(shadow_landings(ball,ground_observations,fps),analysis_spans)
+    if view=="side":events+=restrict_events_to_scenes(fitted_side_landings(ball,events,players,fps,motion_observations),analysis_spans)
+    events=consolidate_floor_contacts(estimate_floor_contacts(events,ball,fps,view,players),ball,fps)
+    if near is not None:
+        events=infer_shot_context(events,players,near.history,fps,ball)
+        events=apply_play_faults(apply_near_half_calls(events,players,near.history,fps,cfg,automatic=True),stroke_faults=False,keep_dead_landings=True)
+    check()
+    elapsed = time.perf_counter()-started
     return {
         "meta": {"cam": cam, "view": view, "video": str(video), "fps": fps, "width": info["width"],
-                 "height": info["height"], "n_frames_processed": f, "calibrated": H is not None,
-                 "ball_model": detector.note},
+                 "height": info["height"], "n_frames_processed": f-start_frame,'first_frame':start_frame, "calibrated": H is not None,
+                 'analysis_spans':analysis_spans,'skipped_alternate_view_frames':skipped_frames,
+                 'primary_view_only':primary is not None,'stable_player_ids':identity is not None,
+                 'calibration_source': str(calib_path) if H is not None else None,
+                 'calibration_fit_rms_cm': H.meta.get('rms_cm') if H is not None else None,
+                 "ball_model": detector.note, 'paddle_status': paddle.status,
+                 'processing_seconds': round(elapsed, 3), 'processing_fps': round((f-start_frame)/max(elapsed, 1e-6), 2),
+                 'timing_seconds': {key: round(value, 3) for key, value in timing.items()},
+                 'contact_observations': dict(observations),
+                 'camera_selection':view_selection,'requested_camera':requested_cam,
+                 'near_court_status':near.status() if near is not None else None},
         "ball": ball, "players": players, "events": events,
+        'court_projections':near.history if near is not None else {},
     }

@@ -1,0 +1,5 @@
+path: /home/giakiet/Desktop/pickleball_var/data/player_dataset
+train: images/train
+val: images/val
+names:
+  0: player

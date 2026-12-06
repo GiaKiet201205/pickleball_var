@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+import time, subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -171,6 +172,7 @@ with tabs[5]:
     c4, c5 = st.columns(2)
     use_pose = c4.checkbox("Nhận diện khung xương (kiểm tra chân/Kitchen)", True)
     save_vid = c5.checkbox("Xuất video có overlay", False)
+    reuse_calibration = st.checkbox("Dùng hiệu chuẩn sân đã lưu cho đúng camera này", False)
     if st.button("▶ Chạy phân tích", type="primary"):
         cmd = [PY, "scripts/07_analyze_video.py", "--name", name, "--offset", str(offset), "--max-frames", str(int(maxf)), "--sqlite"]
         if side_v != NONE:
@@ -181,10 +183,43 @@ with tabs[5]:
             cmd.append("--no-pose")
         if save_vid:
             cmd.append("--save-video")
+        if reuse_calibration:
+            cmd.append('--reuse-calibration')
         if side_v == NONE and top_v == NONE:
             st.error("Chọn ít nhất 1 video.")
         else:
-            run_cmd(cmd, st.empty())
+            out_dir = path_of(cfg, "outputs")
+            for cam_name in ("side", "top"):
+                p = out_dir / f"_live_{cam_name}.jpg"
+                if p.exists():
+                    p.unlink()
+
+            col_s, col_t = st.columns(2)
+            slot_side = col_s.empty()
+            slot_top = col_t.empty()
+            status_box = st.empty()
+
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            while proc.poll() is None:
+                p_side = out_dir / "_live_side.jpg"
+                p_top = out_dir / "_live_top.jpg"
+                if p_side.exists():
+                    try:
+                        slot_side.image(str(p_side), caption="Camera SIDE (đang quét)")
+                    except Exception:
+                        pass
+                if p_top.exists():
+                    try:
+                        slot_top.image(str(p_top), caption="Camera TOP (đang quét)")
+                    except Exception:
+                        pass
+                time.sleep(0.25)
+
+            logs = proc.stdout.read() if proc.stdout else ""
+            if proc.returncode == 0:
+                status_box.success("Phân tích hoàn tất! Chuyển sang tab 'Trọng tài' để xem kết quả chi tiết.")
+            else:
+                status_box.error(f"Lỗi khi phân tích (mã {proc.returncode}):\n{logs}")
 
 # ---------------------------------------------------------------- 7. Trọng tài
 with tabs[6]:

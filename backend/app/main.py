@@ -1,49 +1,110 @@
 """HTTP API for uploading and analyzing pickleball match videos."""
 from __future__ import annotations
 
+import tempfile
+import time
+import math
 import threading
 import uuid
-from collections import defaultdict
+import bisect
+from typing import Literal
+from collections import defaultdict, deque, Counter
 from pathlib import Path
 
 import cv2
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Response, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Response, UploadFile, WebSocket, WebSocketDisconnect
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+import asyncio
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
-from pickvar.config import ROOT, load_config
+from pickvar.cancellation import AnalysisCancelled
+from pickvar.config import load_config
 from pickvar.court import COURT_L, COURT_W, NET_Y, CourtHomography
-from pickvar.events import compute_events
+from pickvar.events import compute_events,timestamp_stream_events
+from pickvar.near_court import apply_near_half_calls
 from pickvar.pipeline import analyze_camera
 from pickvar.tracker import finalize_track
 from pickvar.video_io import VIDEO_EXTS, sanitize
+from pickvar.primary_view import restrict_events_to_scenes
+from pickvar.automatic_calls import estimate_floor_contacts,infer_shot_context,apply_play_faults,consolidate_floor_contacts,same_floor_contact,fitted_side_landings
+from pickvar.stroke_rules import adjudicate_strokes
+from pickvar.rally_rules import automatic_match,rally_outcomes,score_confirmed_rallies,preserve_rally_confirmations,RULE_SOURCE
 
 app = FastAPI(title="Pickleball Match Analyzer", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
 )
+
+_live_executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix='pickvar-live')
+
+
+async def run_in_threadpool(func,*args,**kwargs):
+    """Keep warm-up and live frames on the same dedicated inference thread.
+
+    The generic HTTP worker pool can switch CUDA/cuDNN thread-local caches
+    after a health request, causing multi-second stalls between video frames.
+    """
+    loop=asyncio.get_running_loop()
+    return await loop.run_in_executor(_live_executor,partial(func,*args,**kwargs))
+
+
+@app.on_event('startup')
+async def prepare_live_inference():
+    from pickvar.model_pool import warm_live_models
+    await run_in_threadpool(warm_live_models,load_config())
+
 
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
 _job_frames: dict[str, bytes] = {}
+_client_sequences: dict[str, int] = {}
 _HEATMAP_COLUMNS = 24
 _HEATMAP_ROWS = 53
 
 
 def _update_job(job_id: str, **values) -> None:
     with _jobs_lock:
-        _jobs[job_id].update(values)
+        job=_jobs[job_id]
+        if job.get('_cancel_event') and job['_cancel_event'].is_set() and values.get('state') not in ('cancelled','cancelling'):
+            raise AnalysisCancelled()
+        job.update(values)
+
+
+def _check_job_cancelled(job_id):
+    with _jobs_lock:
+        job=_jobs.get(job_id)
+        if job is None or job.get('_cancel_event') and job['_cancel_event'].is_set():raise AnalysisCancelled()
+
+
+def _cancel_job_locked(job):
+    if job['state'] not in ('queued','processing','cancelling'):return
+    job.setdefault('_cancel_event',threading.Event()).set()
+    queued=job['state']=='queued'
+    job.update(state='cancelled' if queued else 'cancelling',stage='Đã hủy phân tích' if queued else 'Đang dừng phân tích video trước')
+    future=job.get('_future')
+    if queued and (future is None or future.cancel()):
+        path=job.get('_video_path')
+        if path:path.unlink(missing_ok=True)
 
 
 def _player_tracks(result: dict) -> dict[int, dict]:
-    tracks: dict[int, dict] = defaultdict(lambda: {"samples": [], "image_y": []})
+    tracks: dict[int, dict] = defaultdict(lambda: {"samples": [], "scene_samples": [], "image_x": [], "image_y": []})
     for frame_people in result["players"].values():
         for person in frame_people:
             track = tracks[person["id"]]
+            track["image_x"].append((person["bbox"][0] + person["bbox"][2]) / 2)
             track["image_y"].append((person["bbox"][1] + person["bbox"][3]) / 2)
+            track['last_state'] = person.get('state', 'det')
+            if person.get('scene_xy') is not None:
+                track['scene_samples'].append(person['scene_xy'])
             ankles = [point for point in person.get("ankles_court", []) if point is not None]
+            if not ankles and person.get("court_xy") is not None:
+                ankles = [person["court_xy"]]
             if ankles:
                 track["samples"].append(
                     (
@@ -54,16 +115,66 @@ def _player_tracks(result: dict) -> dict[int, dict]:
     return tracks
 
 
+def _motion_score(track: dict) -> float:
+    xs, ys = track["image_x"], track["image_y"]
+    if len(xs) < 3:
+        return 0.0
+    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+    var = sum((x - mx) ** 2 + (y - my) ** 2 for x, y in zip(xs, ys)) / len(xs)
+    return (var ** 0.5) * min(len(xs), 60)
+
+
 def _assign_player_labels(
-    tracks: dict[int, dict], calibrated: bool, height: int, mode: str
+    tracks: dict[int, dict], calibrated: bool, height: int, mode: str, width: int = 1280,
+    active_ids: set[int] | None = None, previous_labels: dict[int, str] | None = None,
 ) -> dict[int, str]:
+    previous_labels = dict(previous_labels or {})
+    if active_ids is not None:
+        occupied = {previous_labels[tid] for tid in active_ids if tid in previous_labels}
+        proposals = []
+        for tid in active_ids - previous_labels.keys():
+            track = tracks.get(tid)
+            if not track or not track['image_x']:
+                continue
+            for old_id, label in previous_labels.items():
+                old = tracks.get(old_id)
+                if old_id in active_ids or label in occupied or not old or not old['image_x']:
+                    continue
+                distance = ((track['image_x'][-1] - old['image_x'][-1]) ** 2 +
+                            (track['image_y'][-1] - old['image_y'][-1]) ** 2) ** .5
+                if distance < max(width, height) * .15:
+                    proposals.append((distance, tid, label))
+        # Reconnect a replacement ID to its last visible public slot, even
+        # when the player has run around the net into the other image half.
+        for _, tid, label in sorted(proposals):
+            if tid not in previous_labels and label not in occupied:
+                previous_labels[tid] = label
+                occupied.add(label)
     sides: dict[str, list[tuple[int, dict]]] = {"A": [], "B": []}
     for tracker_id, track in tracks.items():
-        if calibrated and track["samples"]:
-            mean_y = sum(point[1] for point in track["samples"]) / len(track["samples"])
-            side = "A" if mean_y < NET_Y else "B"
+        if active_ids is not None and tracker_id not in active_ids:
+            continue
+        if not track["image_x"]:
+            continue
+        mean_x = sum(track["image_x"]) / len(track["image_x"])
+        mean_y = sum(track["image_y"]) / len(track["image_y"])
+
+        # Khi chưa hiệu chuẩn sân: loại khán giả hàng trên cùng và trọng tài đứng sát mép biên
+        if not calibrated and not track.get('scene_samples'):
+            if mean_y < height * 0.18:
+                continue
+            if mean_x < width * 0.12 or mean_x > width * 0.88:
+                continue
+
+        if tracker_id in previous_labels:
+            side = _team_for_player(previous_labels[tracker_id], mode)
+        elif track.get('scene_samples'):
+            court_y = sum(point[1] for point in track['scene_samples']) / len(track['scene_samples'])
+            side = 'A' if court_y < .5 else 'B'
+        elif calibrated and track["samples"]:
+            court_y = sum(point[1] for point in track["samples"]) / len(track["samples"])
+            side = "A" if court_y < NET_Y else "B"
         else:
-            mean_y = sum(track["image_y"]) / max(1, len(track["image_y"]))
             side = "A" if mean_y >= height / 2 else "B"
         sides[side].append((tracker_id, track))
 
@@ -74,18 +185,42 @@ def _assign_player_labels(
     )
     labels: dict[int, str] = {}
     for side, side_labels in player_ids.items():
-        candidates = sorted(sides[side], key=lambda item: len(item[1]["image_y"]), reverse=True)[
+        candidates = sorted(sides[side], key=lambda item: (
+            item[1].get('last_state', 'det') != 'pred' if active_ids is not None else True,
+            item[0] in previous_labels, _motion_score(item[1])
+        ), reverse=True)[
             : len(side_labels)
         ]
         candidates.sort(
             key=lambda item: (
                 sum(point[0] for point in item[1]["samples"]) / len(item[1]["samples"])
                 if item[1]["samples"]
-                else 0
+                else (sum(point[0] for point in item[1]['scene_samples']) / len(item[1]['scene_samples'])
+                      if item[1].get('scene_samples') else sum(item[1]["image_x"]) / len(item[1]["image_x"]))
             )
         )
-        for (tracker_id, _), label in zip(candidates, side_labels):
-            labels[tracker_id] = label
+        # Preserve labels of visible players. A retired historical track must
+        # never hide a new visible ID, nor reorder its teammate's public label.
+        occupied = set()
+        for tracker_id, _ in candidates:
+            label = previous_labels.get(tracker_id)
+            if label in side_labels and label not in occupied:
+                labels[tracker_id] = label
+                occupied.add(label)
+        free_labels = iter(label for label in side_labels if label not in occupied)
+        for tracker_id, _ in candidates:
+            if tracker_id not in labels:
+                labels[tracker_id] = next(free_labels)
+    if active_ids is not None:
+        public_ids = ('P1', 'P2') if mode == 'singles' else ('P1', 'P2', 'P3', 'P4')
+        free_labels = iter(label for label in public_ids if label not in labels.values())
+        # Visibility must not depend on an uncertain team assignment for a
+        # newly acquired ID. Fill vacant slots instead of hiding that person.
+        for tid in sorted(active_ids - labels.keys()):
+            label = next(free_labels, None)
+            if label is None:
+                break
+            labels[tid] = label
     return labels
 
 
@@ -96,19 +231,43 @@ def _team_for_player(label: str, mode: str) -> str:
 
 
 def _player_summary(
-    result: dict, mode: str = "doubles"
+    result: dict, mode: str = "doubles", player_labels: dict[int, str] | None = None,
 ) -> tuple[list[dict], list[dict], list[dict]]:
     tracks = _player_tracks(result)
     labels = _assign_player_labels(
-        tracks, result["meta"]["calibrated"], result["meta"]["height"], mode
+        tracks,
+        result["meta"]["calibrated"],
+        result["meta"]["height"],
+        mode,
+        result["meta"].get("width", 1280),
     )
+    if result['meta'].get('stable_player_ids'):
+        labels={tid:f'P{tid}' for tid in tracks}
+    if player_labels is not None:
+        labels = {tid: label for tid, label in player_labels.items() if tid in tracks}
     hits: dict[str, int] = {label: 0 for label in ("P1", "P2", "P3", "P4")}
     events = []
+    player_frames=sorted(result['players'])
     for event in result["events"]:
         public_event = dict(event)
+        public_event.setdefault('frame_exact',event.get('frame',event.get('t',0)*result['meta']['fps']))
+        if event['type']=='bounce' and event.get('ground_contact') not in ('confirmed','estimated'):
+            for field in ('verdict','signed_dist_m','close_call'):public_event.pop(field,None)
         if event["type"] == "hit":
             label = labels.get(event["player_id"])
             public_event["player_label"] = label
+            public_event['team']=_team_for_player(label,mode) if label else None
+            event_frame=public_event['frame_exact']
+            index=bisect.bisect_left(player_frames,event_frame)
+            choices=player_frames[max(0,index-1):index+1]
+            key=min(choices,key=lambda k:abs(k-event_frame)) if choices else None
+            if key is not None and abs(key-event_frame)<=3:
+                person=next((p for p in result['players'][key] if p['id']==event['player_id']),None)
+                if person:
+                    xy=person.get('court_xy')
+                    if xy is None and person.get('scene_xy') is not None:
+                        xy=[person['scene_xy'][0]*COURT_W,person['scene_xy'][1]*COURT_L]
+                    if xy is not None:public_event['player_court_xy']=xy
             if label:
                 hits[label] += 1
         events.append(public_event)
@@ -118,52 +277,181 @@ def _player_summary(
             "id": label,
             "team": _team_for_player(label, mode),
             "hit_count": hits[label],
-            "tracked_frames": len(tracks[tracker_id]["image_y"]),
+            "tracked_frames": sum(len(tracks[tid]["image_y"]) for tid, value in labels.items() if value == label),
         }
-        for tracker_id, label in labels.items()
+        for label in set(labels.values())
     ]
     players.sort(key=lambda player: player["id"])
 
     heat: dict[tuple[int, int], int] = defaultdict(int)
-    if result["meta"]["calibrated"]:
-        selected_ids = set(labels)
-        for frame_people in result["players"].values():
-            for person in frame_people:
-                if person["id"] not in selected_ids:
-                    continue
-                ankles = [point for point in person.get("ankles_court", []) if point is not None]
+    calibrated = result['meta']['calibrated']
+    selected_ids = set(labels)
+    for frame_people in result['players'].values():
+        for person in frame_people:
+            if person['id'] not in selected_ids or person.get('state','det') == 'pred':
+                continue
+            if calibrated:
+                ankles = [point for point in person.get('ankles_court', []) if point is not None]
+                if not ankles and person.get('court_xy') is not None:
+                    ankles = [person['court_xy']]
                 if not ankles:
                     continue
-                x = sum(point[0] for point in ankles) / len(ankles)
-                y = sum(point[1] for point in ankles) / len(ankles)
-                column = min(_HEATMAP_COLUMNS - 1, max(0, int(x / COURT_W * _HEATMAP_COLUMNS)))
-                row = min(_HEATMAP_ROWS - 1, max(0, int(y / COURT_L * _HEATMAP_ROWS)))
-                heat[(column, row)] += 1
+                x = sum(point[0] for point in ankles)/len(ankles)/COURT_W
+                y = sum(point[1] for point in ankles)/len(ankles)/COURT_L
+            else:
+                position = person.get('scene_xy')
+                if position is None or len(position) != 2:
+                    continue
+                x,y = position
+            if not (math.isfinite(x) and math.isfinite(y)):
+                continue
+            if not (-.4 <= x <= 1.4 and -.5 <= y <= 1.5):
+                continue
+            column = min(_HEATMAP_COLUMNS-1,max(0,int(x*_HEATMAP_COLUMNS)))
+            row = min(_HEATMAP_ROWS-1,max(0,int(y*_HEATMAP_ROWS)))
+            heat[(column,row)] += 1
 
     heatmap = [
         {
-            "x": round((column + 0.5) / _HEATMAP_COLUMNS * COURT_W, 3),
-            "y": round((row + 0.5) / _HEATMAP_ROWS * COURT_L, 3),
+            "x": round((column + 0.5) / _HEATMAP_COLUMNS * (COURT_W if calibrated else 1), 4),
+            "y": round((row + 0.5) / _HEATMAP_ROWS * (COURT_L if calibrated else 1), 4),
             "count": count,
         }
         for (column, row), count in heat.items()
     ]
-    return players, events, heatmap
+    return players, adjudicate_strokes(events,mode,result["players"],result["meta"].get("fps",30),detect_faults=False), heatmap
+
+
+class LiveEventSummary:
+    """Commit settled events once; re-evaluate only the bounded trailing window."""
+
+    def __init__(self):
+        self.cutoff = float('-inf')
+        self.hits = Counter()
+        self.bounces = 0
+        self.history = deque(maxlen=8)
+        self.near_history = deque(maxlen=8)
+        self.line_calls = []
+        self.closed_at = None
+        self.scene_id = None
+        self.event_log = []
+        self.provisional_events = []
+        self.floor_candidates = []
+
+    @staticmethod
+    def limits(fps, cfg):
+        tracker, events = cfg['analyze']['tracker'], cfg['analyze']['events']
+        guard = max(round(fps), tracker['max_interp'] + tracker['min_seg_len'] + 4*events['bounce_win'])
+        window = max(round(6*fps), round(3*fps)+2*guard)
+        return guard, window
+
+    def update(self, raw, players, frame, fps, court, view, cfg, labels, tracked_frames, near_projections=None,analysis_spans=None,mode="doubles",frame_times=None,visual_samples=None,motion_samples=None):
+        tracker = cfg['analyze']['tracker']
+        ball = finalize_track(raw, tracker['max_interp'], tracker['min_seg_len'])
+        events = restrict_events_to_scenes(compute_events(ball, players, court, fps, view, cfg),analysis_spans)
+        if frame_times is not None:events=timestamp_stream_events(events,ball,frame_times,fps,cfg['analyze']['events']['hit_accel_ratio'],cfg['analyze']['events']['hit_min_angle'])
+        if visual_samples is not None:
+            from pickvar.ground_contact import verify_ground_contacts,shadow_landings
+            events=verify_ground_contacts(None,events,ball,players,fps,view,visual_samples)
+            direct=restrict_events_to_scenes(shadow_landings(ball,visual_samples,fps),analysis_spans)
+            events=sorted(events+direct,key=lambda e:e['frame_exact'])
+        if view=="side":
+            events+=restrict_events_to_scenes(fitted_side_landings(ball,events,players,fps,motion_samples),analysis_spans)
+        events=consolidate_floor_contacts(estimate_floor_contacts(events,ball,fps,view,players),ball,fps)
+        if near_projections:
+            events=infer_shot_context(events,players,near_projections,fps,ball)
+            events=apply_play_faults(apply_near_half_calls(events,players,near_projections,fps,cfg,automatic=True),stroke_faults=False,keep_dead_landings=True)
+        labelled=[]
+        for original in events:
+            e=dict(original)
+            if e['type']=='hit':e['player_label']=labels.get(e['player_id'])
+            labelled.append(e)
+        events=adjudicate_strokes(labelled,mode,players,fps,detect_faults=False)
+        tail_calls=[]
+        previous_floors=self.floor_candidates
+        self.floor_candidates=[e for e in events if e['type']=='bounce' and e.get('verdict') and e.get('ground_contact') in ('confirmed','estimated')]
+        guard, _ = self.limits(fps, cfg)
+        cutoff = max(self.cutoff,frame-guard)
+        self.provisional_events=[]
+        tail_hits, tail_bounces = [], 0
+        for event in events:
+            if event['frame_exact'] <= self.cutoff:
+                continue
+            # A curved fit with just two outgoing samples can put the break
+            # too early. Confirm it on the next received frame, not at EOF.
+            if (event.get('source')=='curved_side_floor' and event.get('ground_contact')=='estimated'
+                and event['frame_exact']>cutoff and not any(same_floor_contact(event,old,fps) for old in previous_floors)):
+                continue
+            public = dict(event)
+            public["event_status"]="settled" if event["frame_exact"]<=cutoff else "provisional"
+            if event.get('scene_id')!=self.scene_id:
+                self.closed_at=None;self.scene_id=event.get('scene_id')
+            if event['type'] == 'hit':
+                public['player_label'] = labels.get(event['player_id'])
+            if event['type']=='hit' and self.closed_at is not None and event['frame_exact']-self.closed_at>=fps:
+                self.closed_at=None
+            if self.closed_at is not None and event['type']=='bounce' and event['frame_exact']>self.closed_at:
+                public['after_rally_end']=True
+                public['verdict']=event.get('spatial_verdict',event.get('verdict'))
+            if event.get('fault') and event['type']=='hit' and event['frame_exact']<=cutoff:
+                self.closed_at=event['frame_exact']
+            duplicate_floor=event['type']=='bounce' and any(same_floor_contact(event,old,fps) for old in self.near_history)
+            if event['type']=='bounce' and event.get('ground_contact') in ('confirmed','estimated') and public.get('verdict') and not duplicate_floor:
+                if event['frame_exact'] <= cutoff:
+                    self.near_history.append(public)
+                    if event['verdict']=='OUT':self.closed_at=event['frame_exact']
+                else:tail_calls.append(public)
+            if event['frame_exact']>cutoff and (event['type']=='hit' or event['type']=='bounce' and public.get('verdict')):
+                public['needs_review']=True;self.provisional_events.append(public)
+            if event['frame_exact'] <= cutoff:
+                if event['type']=='hit' or (event['type']=='bounce' and public.get('verdict') and not duplicate_floor):
+                    self.event_log.append(public)
+                if event['type'] == 'hit' and public['player_label']:
+                    self.hits[public['player_label']] += 1
+                    self.history.append(public)
+                elif event['type'] == 'bounce' and event.get('ground_contact') in ('confirmed','estimated'):
+                    self.bounces += 1
+            elif event['type'] == 'hit' and public['player_label']:
+                tail_hits.append(public)
+            elif event['type'] == 'bounce' and event.get('ground_contact') in ('confirmed','estimated'):
+                tail_bounces += 1
+        self.cutoff = cutoff
+        self.line_calls=(list(self.near_history)+tail_calls)[-8:]
+        counts = self.hits + Counter(event['player_label'] for event in tail_hits)
+        summary_players = [dict(id=label, hit_count=counts[label], tracked_frames=tracked_frames[label])
+                           for label in sorted(set(labels.values()))]
+        return summary_players, self.bounces+tail_bounces, (list(self.history)+tail_hits)[-8:]
 
 
 def _run_analysis(
     job_id: str, video_path: Path, camera: str, original_name: str, mode: str
 ) -> None:
     try:
+        _check_job_cancelled(job_id)
+        check_cancelled=lambda:_check_job_cancelled(job_id)
         cfg = load_config()
-        info = {"state": "processing", "stage": "Đang phân tích video", "progress": 5}
-        _update_job(job_id, **info)
-        raw: list[dict] = []
+        cfg['analyze'].setdefault('player', {})['player_count'] = 2 if mode == 'singles' else 4
+        cfg['analyze']['reuse_calibration'] = False
+        cfg['analyze']['write_preview'] = False
+        _update_job(job_id, state="processing", stage="Đang phân tích video", progress=5,
+                    live_summary={"total_hits": 0, "total_bounces": 0, "players": []})
+        raw = deque()
+        recent_frames = deque()
+        near_projections = {}
+        visual_samples, motion_samples = {}, {}
+        analysis_spans = []
+        near_keys = deque()
+        live_counts = LiveEventSummary()
+        live_started=time.perf_counter()
+        tracked_frames = Counter()
         observed_players: dict[int, list[dict]] = {}
         annotations: list[dict] = []
+        label_history: dict[int, str] = {}
         meta: dict = {}
+        labels: dict = {}
 
         def update_progress(frame: int, total: int) -> None:
+            check_cancelled()
             progress = 5 + int(90 * frame / total) if total else 5
             _update_job(
                 job_id,
@@ -182,93 +470,121 @@ def _run_analysis(
             court: CourtHomography | None,
             image,
         ) -> None:
+            nonlocal labels
+            check_cancelled()
+            primary=video_meta.get('primary_view')
+            if primary is None or primary['accepted']:
+                scene_id=primary['scene_id'] if primary else 0
+                if analysis_spans and analysis_spans[-1]['scene_id']==scene_id and analysis_spans[-1]['end']==frame-1:
+                    analysis_spans[-1]['end']=frame
+                else:analysis_spans.append(dict(start=frame,end=frame,scene_id=scene_id))
+            elif primary:
+                live_counts.closed_at=frame
             if ball:
                 raw.append(ball)
+            if video_meta.get('ball_ground_observation') is not None:
+                visual_samples[frame]=video_meta['ball_ground_observation']
+            if video_meta.get('ball_motion_observation') is not None:
+                motion_samples[frame]=video_meta['ball_motion_observation']
             if persons:
                 observed_players[frame] = persons
+                recent_frames.append(frame)
+            if video_meta.get('near_court_changed') or frame==0:
+                if 'near_court' in video_meta:
+                    near_projections[frame]=video_meta['near_court']
+                    near_keys.append(frame)
+            _, window = live_counts.limits(fps, cfg)
+            while len(near_keys)>1 and near_keys[1] <= frame-window:
+                near_projections.pop(near_keys.popleft(),None)
+            while raw and raw[0]['f'] < frame-window:
+                raw.popleft()
+            for samples in (visual_samples,motion_samples):
+                for old_frame in list(samples):
+                    if old_frame<frame-window:del samples[old_frame]
+            while recent_frames and recent_frames[0] < frame-window:
+                observed_players.pop(recent_frames.popleft(), None)
             meta.update(
                 calibrated=court is not None,
                 height=video_meta["height"],
                 width=video_meta["width"],
+                paddle_status=video_meta.get("paddle_status"),
             )
-            frame_interval = max(1, round(fps / 8))
-            if frame % frame_interval:
-                return
-
-            tracks = _player_tracks({"players": observed_players})
-            labels = _assign_player_labels(tracks, court is not None, video_meta["height"], mode)
+            frame_interval = max(1, round(fps / 10))
+            active_ids = {person['id'] for person in persons}
+            # A detector can acquire/replace IDs between the 10 Hz UI ticks.
+            # Public-name throttling must never hide those measured people.
+            if video_meta.get('stable_player_ids'):
+                labels={tid:f'P{tid}' for tid in active_ids};label_history.update(labels)
+            elif frame % frame_interval == 0 or active_ids != set(labels):
+                tracks = _player_tracks({"players": observed_players})
+                labels = _assign_player_labels(
+                    tracks, court is not None, video_meta["height"], mode, video_meta["width"],
+                    active_ids=active_ids, previous_labels=label_history,
+                )
+                label_history.update(labels)
             live_people = []
             for person in persons:
                 label = labels.get(person["id"])
                 if label:
+                    tracked_frames[label] += 1
                     live_people.append(
                         {
                             "bbox": person["bbox"],
                             "id": label,
                             "team": _team_for_player(label, mode),
+                            "paddles": person.get("paddles", []),
                         }
                     )
 
             annotation = {
                 "frame": frame,
-                "time": round(frame / fps, 3),
-                "ball": [round(ball["x"], 1), round(ball["y"], 1)] if ball else None,
+                "time": video_meta.get("frame_time", frame / fps),
+                "fps": fps,
+                "view": cfg['cameras'][video_meta.get('effective_camera',camera)]['view'],
+                "ball_state": ball.get("state") if ball else None,
+                "ball_seg": ball.get("seg") if ball else None,
+                "ball": [round(ball["x"], 1), round(ball["y"], 1)] if ball and ball.get("state") == "det" else None,
                 "players": live_people,
+                "primary_view":video_meta.get("primary_view"),
             }
             annotations.append(annotation)
-            annotated = image.copy()
-            for person in live_people:
-                x1, y1, x2, y2 = (int(value) for value in person["bbox"])
-                color = (255, 167, 98) if person["team"] == "B" else (77, 200, 255)
-                cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
-                cv2.putText(
-                    annotated,
-                    person["id"],
-                    (x1, max(20, y1 - 8)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    color,
-                    2,
-                    cv2.LINE_AA,
-                )
-            if annotation["ball"]:
-                point = tuple(round(value) for value in annotation["ball"])
-                cv2.circle(annotated, point, 9, (75, 235, 205), -1, cv2.LINE_AA)
-                cv2.circle(annotated, point, 12, (255, 255, 255), 2, cv2.LINE_AA)
-            encoded, jpg = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 78])
-            if not encoded:
-                raise RuntimeError("Không thể tạo khung hình xem trước đã phân tích.")
             with _jobs_lock:
-                _job_frames[job_id] = jpg.tobytes()
+                _jobs[job_id]["_annotations"] = annotations
 
+            if frame % frame_interval:
+                return
             changes = {
+                "live_meta":dict(meta,fps=fps,stable_player_ids=video_meta.get('stable_player_ids',False)),
+                "primary_view":video_meta.get("primary_view"),
+                "paddle_status": video_meta.get("paddle_status"),
+                "near_court_status": video_meta.get("near_court_status"),
+                'effective_camera':video_meta.get('effective_camera',camera),
+                'camera_selection':video_meta.get('camera_selection'),
                 "processed_frames": frame,
                 "processed_seconds": round(frame / fps, 2),
                 "live_frame": {"frame": frame, "time": round(frame / fps, 3)},
             }
-            if frame % max(1, round(fps * 1.5)) < frame_interval:
-                partial_ball = finalize_track(
-                    raw,
-                    cfg["analyze"]["tracker"]["max_interp"],
-                    cfg["analyze"]["tracker"]["min_seg_len"],
+            if frame % max(1, round(fps * .5)) < frame_interval:
+                summary_players, bounces, hit_events = live_counts.update(
+                    raw, observed_players, frame, fps, court, cfg['cameras'][video_meta.get('effective_camera',camera)]['view'],
+                    cfg, label_history, tracked_frames, near_projections,analysis_spans,mode=mode,
+                    visual_samples=visual_samples,motion_samples=motion_samples,
                 )
-                partial_events = compute_events(
-                    partial_ball,
-                    observed_players,
-                    court,
-                    fps,
-                    cfg["cameras"][camera]["view"],
-                    cfg,
-                )
-                partial_result = {"meta": meta, "players": observed_players, "events": partial_events}
-                summary_players, labeled_events, _ = _player_summary(partial_result, mode)
-                hit_events = [event for event in labeled_events if event["type"] == "hit"]
-                changes["live_summary"] = {
-                    "total_hits": len(hit_events),
-                    "total_bounces": sum(event["type"] == "bounce" for event in labeled_events),
-                    "players": summary_players,
+                for player in summary_players:
+                    player['team'] = _team_for_player(player['id'], mode)
+                changes['live_summary'] = {
+                    'total_hits': sum(player['hit_count'] for player in summary_players),
+                    'total_bounces': bounces, 'players': summary_players,
                 }
-                changes["live_events"] = hit_events[-8:]
+                changes['live_events'] = hit_events
+                changes['live_line_calls'] = live_counts.line_calls
+                changes['_events'] = list(live_counts.event_log)
+                guard,_=live_counts.limits(fps,cfg)
+                ready_frame=max(0,frame-guard)
+                ready_annotation=annotations[min(ready_frame,len(annotations)-1)]
+                changes['ready_through']=ready_annotation['time'] if frame>=guard else 0.
+                changes['analysis_fps']=round((frame+1)/max(.001,time.perf_counter()-live_started),2)
+                changes['source_fps']=fps
             _update_job(job_id, **changes)
 
         result = analyze_camera(
@@ -277,11 +593,45 @@ def _run_analysis(
             cfg,
             progress=update_progress,
             on_frame=update_live_frame,
+            check_cancelled=check_cancelled,
         )
-        players, events, heatmap = _player_summary(result, mode)
+        check_cancelled()
+        players, events, heatmap = _player_summary(result, mode, label_history)
+        outcomes=rally_outcomes(events,mode,automatic=True)
+        match=automatic_match(events,outcomes,mode)
         hits = [event for event in events if event["type"] == "hit"]
-        bounces = [event for event in events if event["type"] == "bounce"]
+        bounces = [event for event in events if event["type"] == "bounce" and event.get('ground_contact') in ('confirmed','estimated')]
+        # Publish cleaned ball coordinates on the original per-frame time grid.
+        final_ball = {point['f']: point for point in result['ball']}
+        call_frames={}
+        for event in events:
+            if event['type']=='bounce' and event.get('ground_contact') in ('confirmed','estimated') and event.get('verdict'):
+                anchor=round(event.get('ground_frame',event['frame']))
+                display={'verdict':event['verdict'],'estimated':bool(event.get('needs_review')) or event.get('line_call_confidence')=='estimated','ground_confirmed':event.get('ground_contact')=='confirmed','ground_estimated':event.get('ground_contact')=='estimated' or bool(event.get('fault')),
+                         'frame':anchor,'t':event.get('ground_time',event['t'])}
+                for frame_number in range(anchor,anchor+max(2,round(result['meta']['fps']*.4))):
+                    call_frames[frame_number]=display
+        for annotation in annotations:
+            point = final_ball.get(annotation['frame'])
+            annotation['line_call']=call_frames.get(annotation['frame'])
+            annotation['ball'] = [point['x'], point['y']] if point and point['state'] == 'det' else None
+            annotation['ball_state'] = point['state'] if point else None
+            annotation['ball_seg'] = point['seg'] if point else None
+            # The final replay uses stored detections, not a live label snapshot.
+            persons = result['players'].get(annotation['frame'], [])
+            annotation['players'] = [
+                {'bbox': person['bbox'], 'id': label_history[person['id']],
+                 'team': _team_for_player(label_history[person['id']], mode),
+                 'paddles': person.get('paddles', [])}
+                for person in persons if person['id'] in label_history
+            ]
         duration = result["meta"]["n_frames_processed"] / result["meta"]["fps"]
+        # Review keeps positions/boxes, not full pose arrays or the ball trace.
+        review_players={frame:[{k:v for k,v in p.items() if k in
+            ('id','bbox','state','court_xy','scene_xy','conf')} for p in people]
+            for frame,people in result['players'].items()}
+        review_analysis={'meta':result['meta'],'players':review_players,
+                         'events':result['events'],'court_projections':result.get('court_projections',{})}
         _update_job(
             job_id,
             state="completed",
@@ -289,33 +639,65 @@ def _run_analysis(
             progress=100,
             result={
                 "video_name": original_name,
-                "camera": camera,
+                "camera": result['meta'].get('cam',camera if camera!='auto' else 'side'),
                 "mode": mode,
                 "meta": result["meta"],
                 "summary": {
                     "duration_seconds": round(duration, 2),
-                    "total_hits": len(hits),
+                    "total_hits": sum(player["hit_count"] for player in players),
                     "total_bounces": len(bounces),
                     "unassigned_hits": sum(not event.get("player_label") for event in hits),
                     "players": players,
                 },
                 "heatmap": heatmap,
+                "heatmap_space": ('court_meters' if result['meta']['calibrated'] else 'normalized_court') if heatmap else 'unavailable',
                 "events": events,
                 "annotations": annotations,
+                'rallies':outcomes,
+                'match':match,
+                'rule_source':RULE_SOURCE,
             },
+            _analysis=review_analysis,
+            _labels=label_history,
         )
         with _jobs_lock:
             _job_frames.pop(job_id, None)
+    except AnalysisCancelled:
+        with _jobs_lock:_job_frames.pop(job_id,None)
+        _update_job(job_id,state='cancelled',stage='Đã hủy phân tích',_annotations=[],_events=[],live_events=[],live_line_calls=[])
     except Exception as exc:
         with _jobs_lock:
             _job_frames.pop(job_id, None)
-        _update_job(job_id, state="failed", stage="Phân tích thất bại", error=str(exc))
-        raise
+            token=_jobs[job_id].get('_cancel_event')
+            cancelled=token is not None and token.is_set()
+        if cancelled:
+            _update_job(job_id,state='cancelled',stage='Đã hủy phân tích',_annotations=[],_events=[],live_events=[],live_line_calls=[])
+        else:
+            _update_job(job_id, state="failed", stage="Phân tích thất bại", error=str(exc))
+            raise
+    finally:
+        video_path.unlink(missing_ok=True)
 
 
 @app.get("/api/health")
-def health() -> dict:
-    return {"status": "ok"}
+async def health() -> dict:
+    return {"status": "ok", "analysis_queue_protocol": 1}
+
+
+async def _dispatch_uploaded_analysis(job_id,video_path,*args):
+    from pickvar.model_pool import shared_models
+    def run():
+        with shared_models():_run_analysis(job_id,video_path,*args)
+    with _jobs_lock:
+        if _jobs[job_id]['state']=='cancelled':
+            video_path.unlink(missing_ok=True);return
+        future=_live_executor.submit(run)
+        _jobs[job_id]['_future']=future
+    try:
+        await asyncio.wrap_future(future)
+    except asyncio.CancelledError:
+        with _jobs_lock:_cancel_job_locked(_jobs[job_id])
+        if future.cancelled():video_path.unlink(missing_ok=True)
 
 
 @app.post("/api/analyze", status_code=202)
@@ -324,9 +706,11 @@ async def upload_video(
     camera: str = "side",
     mode: str = "doubles",
     video: UploadFile = File(...),
+    client_id: str | None = None,
+    client_sequence: int = 0,
 ) -> dict:
     cfg = load_config()
-    if camera not in cfg["cameras"]:
+    if camera not in (*cfg["cameras"],'auto'):
         raise HTTPException(status_code=422, detail=f"Camera không hợp lệ: {camera}")
     if mode not in ("singles", "doubles"):
         raise HTTPException(status_code=422, detail=f"Chế độ thi đấu không hợp lệ: {mode}")
@@ -335,10 +719,20 @@ async def upload_video(
     if extension not in VIDEO_EXTS:
         raise HTTPException(status_code=415, detail="Định dạng video chưa được hỗ trợ.")
 
+    if client_id is not None:
+        if not 8<=len(client_id)<=96 or not all(c.isalnum() or c in '-_' for c in client_id) or client_sequence<=0:
+            raise HTTPException(status_code=422,detail='Phiên phân tích không hợp lệ.')
+        with _jobs_lock:
+            latest=_client_sequences.get(client_id,0)
+            if client_sequence>latest:
+                _client_sequences[client_id]=client_sequence
+                for previous in _jobs.values():
+                    if previous.get('client_id')==client_id:_cancel_job_locked(previous)
+
     job_id = uuid.uuid4().hex
-    upload_dir = ROOT / cfg["paths"]["videos"] / camera
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    video_path = upload_dir / f"web_{job_id}_{sanitize(Path(original_name).stem)}{extension}"
+    tmp_dir = Path(tempfile.gettempdir()) / "pickvar_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    video_path = tmp_dir / f"web_{job_id}_{sanitize(Path(original_name).stem)}{extension}"
     try:
         size = 0
         with video_path.open("wb") as target:
@@ -354,6 +748,7 @@ async def upload_video(
         await video.close()
 
     with _jobs_lock:
+        stale=client_id is not None and client_sequence<_client_sequences.get(client_id,0)
         _jobs[job_id] = {
             "id": job_id,
             "state": "queued",
@@ -362,18 +757,44 @@ async def upload_video(
             "video_name": original_name,
             "camera": camera,
             "mode": mode,
+            "_annotations": [],
+            "client_id":client_id,"client_sequence":client_sequence,
+            "queued_at":time.time(),"_cancel_event":threading.Event(),"_video_path":video_path,
         }
-    background_tasks.add_task(_run_analysis, job_id, video_path, camera, original_name, mode)
-    return {"id": job_id, "state": "queued"}
+        if stale:_cancel_job_locked(_jobs[job_id])
+    background_tasks.add_task(_dispatch_uploaded_analysis, job_id, video_path, camera, original_name, mode)
+    return {"id": job_id, "state": "cancelled" if stale else "queued"}
+
+
+@app.delete('/api/analyze/{job_id}')
+async def cancel_analysis(job_id: str) -> dict:
+    with _jobs_lock:
+        job=_jobs.get(job_id)
+        if job is None:raise HTTPException(status_code=404,detail='Không tìm thấy phiên phân tích.')
+        _cancel_job_locked(job)
+        return dict(id=job_id,state=job['state'])
 
 
 @app.get("/api/analyze/{job_id}")
-def get_analysis(job_id: str) -> dict:
+def get_analysis(job_id: str, since: int = 0, events_since: int = 0) -> dict:
     with _jobs_lock:
         job = _jobs.get(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Không tìm thấy phiên phân tích.")
-        return dict(job)
+        data = {k: v for k, v in job.items() if not k.startswith('_')}
+        if job['state']=='queued':
+            active=[j for j in _jobs.values() if j['state'] in ('processing','cancelling')]
+            queued=[j['id'] for j in _jobs.values() if j['state']=='queued']
+            data['queue_position']=queued.index(job_id)+1
+            data['waiting_seconds']=round(time.time()-job.get('queued_at',time.time()))
+            data['stage']='Đang dừng tác vụ trước để chuyển video' if active and all(j['state']=='cancelling' for j in active) else f"Đang chờ bộ xử lý · vị trí {data['queue_position']}"
+        ann = job.get("_annotations", [])
+        data["annotations_delta"] = ann[since:]
+        data["annotations_total"] = len(ann)
+        events=job.get("_events",[])
+        data["events_delta"]=events[max(0,events_since):]
+        data["events_total"]=len(events)
+        return data
 
 
 @app.get("/api/analyze/{job_id}/frame")
@@ -389,3 +810,157 @@ def get_live_frame(job_id: str) -> Response:
         media_type="image/jpeg",
         headers={"Cache-Control": "no-store"},
     )
+
+
+class BounceReview(BaseModel):
+    frame: float
+    action: Literal['confirm','reject']
+    image_xy: tuple[float,float] | None = None
+    time: float | None = None
+    shot_kind: Literal['unknown','rally','serve'] = 'unknown'
+    target_half: Literal['near','far'] | None = None
+    target_column: Literal['left','right'] | None = None
+
+
+def _refresh_adjudication(job,changed_times=()):
+    raw=job['_analysis'];fps=raw['meta']['fps']
+    for hit in raw['events']:
+        if hit.pop('review_serve_context',False):
+            hit.pop('serve_confirmed',None);hit.pop('shot_kind',None)
+    for landing in raw['events']:
+        if landing.get('ground_contact')!='confirmed' or landing.get('shot_kind')!='serve':continue
+        earlier=[h for h in raw['events'] if h['type']=='hit' and h['frame_exact']<landing['frame_exact']]
+        if earlier:max(earlier,key=lambda e:e['frame_exact']).update(shot_kind='serve',serve_confirmed=True,review_serve_context=True)
+    raw['events']=apply_play_faults(apply_near_half_calls(raw['events'],raw['players'],raw.get('court_projections',{}),fps,load_config(),automatic=True),stroke_faults=False,keep_dead_landings=True)
+    _,events,_=_player_summary(raw,job['mode'],job.get('_labels') or None)
+    result=job['result'];result['events']=events
+    result['summary']['total_bounces']=sum(e['type']=='bounce' and e.get('ground_contact')=='confirmed' for e in events)
+    outcomes=rally_outcomes(events,job['mode'])
+    # Only the affected rally needs confirmation again. Service-dependent
+    # points are recomputed while unrelated confirmations remain intact.
+    outcomes=preserve_rally_confirmations(result.get('rallies',[]),outcomes,changed_times)
+    result['rallies']=outcomes;result['match']=score_confirmed_rallies(outcomes,job.get('_initial_server'),job['mode'],target_points=job.get('_target_points',11))
+    for annotation in result['annotations']:annotation['line_call']=None
+    index={a['frame']:a for a in result['annotations']}
+    for event in events:
+        if event['type']!='bounce' or event.get('ground_contact') not in ('confirmed','estimated') or not event.get('verdict'):continue
+        anchor=round(event.get('ground_frame',event['frame']))
+        for f in range(anchor,anchor+max(2,round(fps*.4))):
+            if f in index:index[f]['line_call']={'verdict':event['verdict'],'estimated':True,'ground_confirmed':event.get('ground_contact')=='confirmed','ground_estimated':event.get('ground_contact')=='estimated' or bool(event.get('fault')),'frame':anchor,'t':event.get('ground_time',event['t'])}
+
+
+def _adjudication_response(result):
+    # Do not resend every video-frame annotation for a one-point correction.
+    return {'result':{key:result[key] for key in ('events','rallies','match','summary')}}
+
+
+@app.post('/api/analyze/{job_id}/bounce-review')
+def review_bounce(job_id: str,review: BounceReview):
+    with _jobs_lock:
+        job=_jobs.get(job_id)
+        if job is None:raise HTTPException(404,'Không tìm thấy phiên phân tích.')
+        if job.get('state')!='completed' or '_analysis' not in job:raise HTTPException(409,'Chờ phân tích hoàn tất trước khi xác nhận.')
+        raw=job['_analysis']
+        first_frame=raw['meta'].get('first_frame',0)
+        if not math.isfinite(review.frame) or not first_frame<=review.frame<first_frame+raw['meta']['n_frames_processed']:
+            raise HTTPException(422,'Thời điểm không hợp lệ.')
+        event=next((e for e in raw['events'] if e['type']=='bounce' and abs(e['frame_exact']-review.frame)<.51),None)
+        created=event is None
+        if created:
+            if review.action!='confirm':raise HTTPException(404,'Không tìm thấy tình huống bóng này.')
+            if not math.isfinite(review.frame):raise HTTPException(422,'Thời điểm không hợp lệ.')
+            event={'type':'bounce','frame':round(review.frame),'frame_exact':review.frame,
+                   't':review.frame/raw['meta']['fps'],'source':'user_review','confidence':'high'}
+        old_time=event['t']
+        if review.action=='confirm':
+            if review.image_xy is None:raise HTTPException(422,'Chọn điểm bóng chạm sàn trên video.')
+            x,y=review.image_xy
+            if not (math.isfinite(x) and math.isfinite(y) and 0<=x<raw['meta']['width'] and 0<=y<raw['meta']['height']):
+                raise HTTPException(422,'Điểm chạm không hợp lệ.')
+            if review.time is not None:
+                annotations=job['result']['annotations']
+                times=[a.get('time',a['frame']/raw['meta']['fps']) for a in annotations]
+                end=times[-1]+1/raw['meta']['fps'] if times else (first_frame+raw['meta']['n_frames_processed'])/raw['meta']['fps']
+                begin=times[0] if times else first_frame/raw['meta']['fps']
+                if not math.isfinite(review.time) or not begin<=review.time<end:raise HTTPException(422,'Thời điểm không hợp lệ.')
+                index=bisect.bisect_right(times,review.time+1e-5)-1
+                selected=annotations[index] if index>=0 else None
+                frame=selected['frame'] if selected is not None else math.floor(review.time*raw['meta']['fps']+1e-5)
+                stamp=times[index] if index>=0 else frame/raw['meta']['fps']
+                event.update(t=stamp,frame=frame,frame_exact=float(frame))
+            event.update(image_xy=[x,y],ground_contact='confirmed',ground_evidence='user_confirmed',
+                         ground_frame=event['frame'],ground_time=event['t'],
+                         shot_kind=review.shot_kind,target_half=review.target_half,target_column=review.target_column,
+                         phase_confirmed=review.shot_kind=='rally')
+            if created:raw['events'].append(event)
+        else:
+            event.update(ground_contact='rejected',ground_evidence='user_rejected')
+            event.pop('verdict',None)
+        _refresh_adjudication(job,(old_time,event['t']))
+        return _adjudication_response(job['result'])
+
+
+class MatchReview(BaseModel):
+    action: Literal['reset','confirm_rally']
+    serving_team: Literal['A','B'] | None = None
+    rally_id: int | None = None
+    winner: Literal['A','B'] | None = None
+    target_points: Literal[11,15,21] = 11
+
+
+@app.post('/api/analyze/{job_id}/match')
+def review_match(job_id: str,review: MatchReview):
+    with _jobs_lock:
+        job=_jobs.get(job_id)
+        if job is None:raise HTTPException(404,'Không tìm thấy phiên phân tích.')
+        if job.get('state')!='completed':raise HTTPException(409,'Chờ phân tích hoàn tất.')
+        result=job['result']
+        if review.action=='reset':
+            job['_initial_server']=review.serving_team
+            job['_target_points']=review.target_points
+            for rally in result['rallies']:rally.pop('confirmed_winner',None)
+        else:
+            rally=next((r for r in result['rallies'] if r['id']==review.rally_id),None)
+            if rally is None or review.winner is None:raise HTTPException(422,'Chọn pha bóng và đội thắng pha.')
+            rally['confirmed_winner']=review.winner
+        result['match']=score_confirmed_rallies(result['rallies'],job.get('_initial_server'),job['mode'],target_points=job.get('_target_points',11))
+        return _adjudication_response(result)
+
+
+@app.websocket('/api/live')
+async def live_frames(websocket: WebSocket):
+    """One acknowledged frame at a time; never accepts/scans a whole video."""
+    from pickvar.streaming import FrameStreamAnalyzer,decode_frame_packet
+    await websocket.accept()
+    try:
+        init=await websocket.receive_json()
+        camera=init.get('camera','auto');mode=init.get('mode','doubles')
+        if camera not in ('auto','side','top') or mode not in ('singles','doubles'):
+            await websocket.send_json(dict(type='error',message='Góc quay/chế độ không hợp lệ.'))
+            await websocket.close(code=1008);return
+        def labels(people,shape,mode,previous,active):
+            return _assign_player_labels(_player_tracks({'players':people}),False,shape[0],mode,shape[1],active_ids=active,previous_labels=previous)
+        session=FrameStreamAnalyzer(load_config(),camera,mode,LiveEventSummary,labels)
+        await websocket.send_json(dict(type='ready',transport='frames',id=uuid.uuid4().hex))
+        while True:
+            message=await websocket.receive()
+            if message['type']=='websocket.disconnect':break
+            if message.get('text') is not None:
+                import json
+                command=json.loads(message['text'])
+                if command.get('type')=='reset_match':
+                    t=command.get('time',0)
+                    if isinstance(t,(int,float)) and math.isfinite(t):session.reset_match(t)
+                continue
+            if message.get('bytes') is None:continue
+            try:
+                header,frame=await run_in_threadpool(decode_frame_packet,message['bytes'])
+                result=await run_in_threadpool(session.process,header,frame)
+                await websocket.send_json(result)
+            except ValueError as error:
+                await websocket.send_json(dict(type='error',message=str(error)))
+    except WebSocketDisconnect:
+        pass
+    except Exception as error:
+        try:await websocket.send_json(dict(type='error',message=f'Nhận diện trực tiếp bị gián đoạn: {error}'))
+        except (RuntimeError,WebSocketDisconnect):pass

@@ -92,6 +92,9 @@ def test_events_and_fusion():
     print("  Side:", [(e["verdict"], e["court_xy"], e["signed_dist_m"]) for e in b])
     assert len(b) == 1 and b[0]["verdict"] == "OUT"
     assert np.hypot(*(np.array(b[0]["court_xy"]) - gt[0])) < 0.15
+    # Synthetic ground-truth bounce is explicit; a 2D turn alone is no longer
+    # sufficient to make a fused line call in production.
+    for event in b:event['ground_contact']='confirmed'
     # camera top giả lập: dùng H khác, cùng điểm chạm
     H_c2i_top = np.array([[70, 2, 120], [1, -70, 1000], [0, 0, 1.0]])
     H_top = CourtHomography(np.linalg.inv(H_c2i_top))

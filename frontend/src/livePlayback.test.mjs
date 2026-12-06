@@ -1,0 +1,37 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {LivePlayback,visibleEvent} from './livePlayback.mjs';
+class Video {
+ constructor(){this.paused=true;this.currentTime=0;this.listeners=new Map();}
+ addEventListener(n,f){this.listeners.set(n,f);} removeEventListener(n){this.listeners.delete(n);}
+ play(){this.paused=false;this.listeners.get('play')?.();return Promise.resolve();}
+ pause(){this.paused=true;this.listeners.get('pause')?.();}
+}
+test('play buffers at AI frontier and resumes as settled events arrive',()=>{
+ const v=new Video(),c=new LivePlayback(v);c.update(0,true);v.play();
+ assert.equal(v.paused,true);assert.equal(c.buffering,true);
+ c.update(.5,true);assert.equal(v.paused,false);
+ v.currentTime=.55;c.tick();assert.ok(v.currentTime<=.5);assert.equal(v.paused,true);
+ c.update(1,true);assert.equal(v.paused,false);
+});
+test('user pause is respected as more inference arrives',()=>{
+ const v=new Video(),c=new LivePlayback(v);c.update(1,true);v.play();v.pause();c.update(2,true);
+ assert.equal(v.paused,true);assert.equal(c.wantsPlay,false);
+});
+test('completed video and replay allow seeking ahead',()=>{
+ const v=new Video(),c=new LivePlayback(v);c.update(1,false);v.currentTime=100;c.tick();assert.equal(v.currentTime,100);
+ c.destroy();assert.equal(v.listeners.size,0);
+});
+test('contact indication uses original event time, never the future or an old mark',()=>{
+ const events=[{t:1,type:'hit'},{t:2,type:'bounce',ground_time:2.04}];
+ assert.equal(visibleEvent(events,.9),null);assert.equal(visibleEvent(events,1.1)?.type,'hit');
+ assert.equal(visibleEvent(events,1.9),null);assert.equal(visibleEvent(events,2.05)?.type,'bounce');
+});
+
+test('late event delivery and backward seeking keep touch cards on source time',async()=>{
+ const {touchesThrough}=await import('./livePlayback.mjs');
+ const players=[{id:'P1'},{id:'P2'}],events=[{t:1,type:'hit',player_label:'P1'},{t:2,type:'hit',player_label:'P2'},{t:2.2,type:'hit',player_label:'P2'}];
+ const counts=t=>touchesThrough(events,t,players).map(p=>p.hit_count);
+ assert.deepEqual(counts(.5),[0,0]);assert.deepEqual(counts(1.2),[1,0]);assert.deepEqual(counts(2.3),[1,2]);
+ assert.deepEqual(counts(1.2),[1,0]);
+});
