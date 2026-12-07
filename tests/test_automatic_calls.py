@@ -140,26 +140,27 @@ class AutomaticCallsTests(unittest.TestCase):
 
     def test_near_scope_includes_kitchen_and_baseline_and_does_not_treat_net_touch_as_fault(self):
         helper=court_helpers.NearCourtTests();cfg=load_config()
-        snap={'H':helper.homography().H.tolist(),'source':'automatic_white_lines','scope':'near','uncertainty_m':.02}
-        # Opponent's ball can touch the net, then land legally in our kitchen.
+        snap={'H':helper.homography().H.tolist(),'source':'automatic_white_lines','scope':'near','view':'side','uncertainty_m':.02}
+        # Net-touched shots are out on the side camera, even if the ball
+        # would otherwise land inside the near half.
         for xy in ((2,4.8),(2,4.572),(2,.0)):
             e=helper.bounce(*xy)
             e.update(shot_kind='rally',net_contact=True,first_landing=True,hitter_court_xy=[2,10])
             call=apply_near_half_calls([e],{}, {0:snap},30,cfg,automatic=True)[0]
-            self.assertEqual(call['verdict'],'IN');self.assertEqual(call['court_scope'],'near')
+            self.assertEqual(call['verdict'],'OUT');self.assertEqual(call['court_scope'],'near')
         far=helper.bounce(2,10);far.update(shot_kind='rally')
         self.assertNotIn('verdict',apply_near_half_calls([far],{}, {0:snap},30,cfg,automatic=True)[0])
 
     def test_failed_return_landing_back_on_hitter_side_is_out_and_not_an_extra_hit(self):
         helper=court_helpers.NearCourtTests();cfg=load_config()
-        snap={'H':helper.homography().H.tolist(),'source':'automatic_white_lines','scope':'near','uncertainty_m':.02}
+        snap={'H':helper.homography().H.tolist(),'source':'automatic_white_lines','scope':'near','view':'side','uncertainty_m':.02}
         # A shot into the net falls back on the near-side hitter's court.
         strike=dict(hit(0,xy=(2,2)),image_xy=[300,300])
         floor=helper.bounce(2,6)
         floor.update(shot_kind='rally',net_contact=True,first_landing=True,hitter_court_xy=[2,2])
         events=apply_near_half_calls([strike,floor],{}, {0:snap},30,cfg,automatic=True)
         self.assertNotIn('verdict',events[0]);self.assertEqual(events[1]['verdict'],'OUT')
-        self.assertEqual(events[1]['rule_reason'],'ball_landed_on_hitter_side')
+        self.assertEqual(events[1]['rule_reason'],'ball_contacted_net')
         self.assertEqual(sum(e['type']=='hit' for e in events),1)
         self.assertEqual(rally_outcomes(events,automatic=True)[0]['winner'],'B')
 

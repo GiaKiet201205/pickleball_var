@@ -31,8 +31,8 @@ class NearCourtTests(unittest.TestCase):
         image_xy=self.homography().court_to_image([[x,y]])[0].tolist()
         return {'type':'bounce','source':'side_vertical','frame':10,'frame_exact':10.,'t':10/30,
                 'image_xy':image_xy,'confidence':'high','ground_contact':'confirmed','ground_evidence':'shadow_convergence'}
-    def call(self,event,players=None,projections=None):
-        return apply_near_half_calls([event],players or {},projections or self.snapshot(),30,load_config())[0]
+    def call(self,event,players=None,projections=None,automatic=False):
+        return apply_near_half_calls([event],players or {},projections or self.snapshot(),30,load_config(),automatic=automatic)[0]
     def test_painted_lines_are_detected_on_gray_and_blue_surfaces(self):
         for color in [(100,110,105),(160,95,40)]:
             detected=detect_court_from_lines(self.painted(color))
@@ -46,6 +46,15 @@ class NearCourtTests(unittest.TestCase):
         self.assertEqual(self.call(self.bounce(-.25,2))['verdict'],'OUT')
         boundary=self.call(self.bounce(0,2))
         self.assertEqual(boundary['verdict'],'REVIEW');self.assertTrue(boundary['needs_review'])
+    def test_automatic_side_always_binary_for_near_half_and_line_touch_is_in(self):
+        snap=self.snapshot();snap[0].update(view='side',scope='near')
+        for x,y,expected in ((3,2,'IN'),(0,2,'IN'),(-.25,2,'OUT'),(-1,2,'OUT')):
+            result=self.call(self.bounce(x,y),projections=snap,automatic=True)
+            # The automatic path is intentionally binary on the side camera;
+            # uncertain line situations are handled by geometry, not REVIEW.
+            self.assertEqual(result.get('verdict'),expected)
+            self.assertFalse(result.get('needs_review',False))
+
     def test_far_half_is_not_called(self):
         event=self.bounce(3,NET_Y+1);event['verdict']='IN'
         result=self.call(event)
@@ -113,7 +122,7 @@ class NearCourtTests(unittest.TestCase):
         self.assertEqual(bounce['court_scope'],'near')
         self.assertEqual(bounce['verdict'],'IN')
         self.assertEqual(bounce['ground_contact'],'estimated')
-        self.assertTrue(bounce['needs_review'])
+        self.assertFalse(bounce['needs_review'])
         self.assertEqual(bounce['projection_source'],'automatic_white_lines')
 
     def test_diagnostic_window_keeps_source_frame_numbers_and_counts_only_window_frames(self):

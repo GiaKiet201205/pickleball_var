@@ -58,6 +58,47 @@ class NearCourtTracker:
                 'message':(f'Đã đọc {name}; tự động phân tích điểm nảy và IN/OUT' if self.current else f'Chưa xác định rõ đường biên {name}')}
 
 
+def mark_side_net_contacts(events, ball, projections, fps):
+    """Conservative side-view net-contact annotation from measured flight points.
+
+    Only the near-half court and a bounce inside the court-side window are
+    considered.  This never changes top/down camera calls.
+    """
+    if not projections or not ball:
+        return events
+    snapshots={int(k):v for k,v in projections.items()}
+    measured=[p for p in ball if p.get('state') in ('det','interp') and p.get('x') is not None]
+    result=[]
+    for original in events:
+        event=dict(original)
+        if event.get('type')!='bounce' or event.get('net_contact'):
+            result.append(event);continue
+        f=float(event.get('frame_exact',event.get('frame',0)))
+        keys=sorted(snapshots)
+        index=bisect.bisect_right(keys,f)-1
+        snapshot=snapshots[keys[index]] if index>=0 and f-keys[index]<=fps else None
+        if snapshot is None or snapshot.get('view')!='side' or snapshot.get('scope','near')=='full':
+            result.append(event);continue
+        h=CourtHomography(snapshot['H'])
+        net=h.court_to_image([[0,NET_Y],[COURT_W,NET_Y]])
+        a,b=net
+        length=max(1.,float(np.linalg.norm(b-a)))
+        nearby=[]
+        for point in measured:
+            if abs(float(point['f'])-f)<=max(4,round(fps*.35)):
+                px,py=float(point['x']),float(point['y'])
+                t=float(np.dot([px-a[0],py-a[1]],b-a)/max(1.,np.dot(b-a,b-a)))
+                distance=float(np.linalg.norm([px-a[0],py-a[1]]-t*(b-a))) if 0<=t<=1 else np.inf
+                if np.isfinite(distance) and distance<=18:
+                    xy=h.image_to_court([[px,py]])[0]
+                    if np.isfinite(xy).all() and abs(float(xy[1])-NET_Y)<=.55:
+                        nearby.append(point)
+        if len(nearby)>=2:
+            event['net_contact']=True
+        result.append(event)
+    return result
+
+
 def apply_near_half_calls(events,players,projections,fps,cfg,automatic=False):
     if not projections:return events
     snapshots={int(k):v for k,v in projections.items()}
@@ -152,16 +193,30 @@ def apply_near_half_calls(events,players,projections,fps,cfg,automatic=False):
             if legal['verdict']=='REVIEW':reason=reason or legal['reason']
             legal=nominal
             hitter=item.get('hitter_court_xy')
-            if item.get('first_landing') and hitter is not None and (hitter[1]<NET_Y)==(y<NET_Y) and legal['verdict']=='IN':
+            if (snapshot.get('view')!='side' and item.get('first_landing') and hitter is not None
+                    and (hitter[1]<NET_Y)==(y<NET_Y) and legal['verdict']=='IN'):
                 legal=dict(verdict='OUT',reason='ball_landed_on_hitter_side',rule='10.C.2')
+            if snapshot.get('view')=='side' and item.get('net_contact'):
+                legal=dict(verdict='OUT',reason='ball_contacted_net',rule='9.A')
+                reason=None
         item.update(verdict=legal['verdict'],rule=legal['rule'],rule_reason=legal['reason'],
                     rule_scope='boundary_only' if shot_kind=='unknown' else 'serve_landing' if shot_kind=='serve' else 'rally_boundary')
         if legal['verdict']=='REVIEW':reason=legal['reason']
-        if info['close_call'] or abs(y-NET_Y)<uncertainty:
+        if snapshot.get('view')!='side' and (info['close_call'] or abs(y-NET_Y)<uncertainty):
             reason=reason or 'close_to_line_or_scope_boundary'
         item['line_call_status']='estimated' if snapshot['source']=='automatic_white_lines' else 'calibrated'
         item['line_call_confidence']='estimated' if snapshot['source']=='automatic_white_lines' else 'calibrated'
-        if item.get('ground_contact')=='rejected':
+        if automatic and snapshot.get('view')=='side':
+            if item.get('net_contact'):
+                verdict='OUT';rule='9.A';rule_reason='ball_contacted_net'
+            elif info['signed_dist_m'] + radius >= 0:
+                verdict='IN';rule='8.B';rule_reason='inside_court'
+            else:
+                verdict='OUT';rule='boundary_only';rule_reason='outside_court'
+            item.update(verdict=verdict,spatial_verdict=verdict,rule=rule,
+                        rule_reason=rule_reason,needs_review=False)
+            item.pop('line_call_reason',None)
+        elif item.get('ground_contact')=='rejected':
             item.pop('verdict',None)
         elif reason:
             item.update(needs_review=True,line_call_reason=reason)

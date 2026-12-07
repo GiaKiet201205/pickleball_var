@@ -97,10 +97,13 @@ analyze:
     min_seg_len: 4           # đoạn track ngắn hơn N frame coi là nhiễu
   events:
     bounce_win: 3
-    bounce_min_vy: 1.5       # px/frame - vận tốc rơi tối thiểu để tính là bóng nảy (camera side)
-    bounce_ratio: [0.2, 1.4] # |vy sau| / |vy trước| (hệ số nảy)
-    speed_drop_ratio: [0.45, 0.9]   # camera top: tốc độ sau/trước khi nảy
-    speed_drop_max_angle: 25
+    bounce_min_vy: 1.5
+    bounce_ratio: [0.2, 1.4]
+    speed_drop_ratio: [0.25, 0.92]   # mở rộng dải giảm tốc cho cam top
+    speed_drop_max_angle: 75         # nới góc bẻ cam top lên 75 độ
+    bounce_min_turn_angle: 32        # góc bẻ tối thiểu để bắt giao điểm 2 tia
+    bounce_model: models/bounce_clf.pkl
+    bounce_model_threshold: 0.50
     hit_win: 3
     hit_min_angle: 30        # độ - đổi hướng đột ngột
     hit_accel_ratio: 1.6     # tốc độ sau/trước

@@ -6,6 +6,8 @@
 from __future__ import annotations
 import bisect
 import math
+from .bounce_classifier import filter_bounces_with_ml
+
 
 import numpy as np
 
@@ -120,27 +122,122 @@ def detect_bounces_speed_drop(ball, fps, win=3, ratio_range=(0.45, 0.9), max_ang
     return _nms(cands, key=lambda c: c["_score"], min_sep=2 * win)
 
 
-def detect_side_ground_impulses(ball,fps,win=3,min_vy=1.5):
-    """A perspective bounce can reduce image-y velocity without reversing it."""
-    candidates=[]
+def detect_side_ground_impulses(ball, fps, win=3, min_vy=1.5):
+    """Bắt pha chạm đất theo góc phối cảnh khi vy giảm đột ngột hoặc bẻ ngang."""
+    candidates = []
     for segment in _segments(ball):
-        points=[ball[k] for k in segment]
-        if len(points)<2*win+1:continue
-        clock,origin=_time_axis(points,fps)
-        xy=np.array([[p['x'],p['y']] for p in points])
-        for i in range(win,len(points)-win):
-            left,right=clock[i]-clock[i-win],clock[i+win]-clock[i]
-            if min(left,right)<=0:continue
-            vin=(xy[i]-xy[i-win])/left;vout=(xy[i+win]-xy[i])/right
-            speed=np.linalg.norm(vin);drop=vin[1]-vout[1]
-            if (vin[1]<min_vy or vout[1]>=vin[1]*.8 or drop<max(2.,speed*.2) or
-                _angle_deg(vin,vout)>60 or abs(vout[0]-vin[0])>max(2.,speed*.5)):continue
-            if vin[0]*vout[0]<0 and min(abs(vin[0]),abs(vout[0]))>speed*.15:continue
-            candidates.append(dict(type='bounce',source='side_ground_impulse',frame=points[i]['f'],
-                                   frame_exact=float(points[i]['f']),t=origin+clock[i]/fps,
-                                   image_xy=xy[i].tolist(),confidence='low',
-                                   features=dict(vy_in=float(vin[1]),vy_out=float(vout[1])),_score=float(drop/max(speed,1.))))
-    return _nms(candidates,key=lambda e:e['_score'],min_sep=2*win)
+        points = [ball[k] for k in segment]
+        if len(points) < 2 * win + 1:
+            continue
+        clock, origin = _time_axis(points, fps)
+        xy = np.array([[p['x'], p['y']] for p in points], float)
+        for i in range(win, len(points) - win):
+            left, right = clock[i] - clock[i - win], clock[i + win] - clock[i]
+            if min(left, right) <= 0:
+                continue
+            vin = (xy[i] - xy[i - win]) / left
+            vout = (xy[i + win] - xy[i]) / right
+            speed = float(np.linalg.norm(vin))
+            drop = float(vin[1] - vout[1])
+            ang = float(_angle_deg(vin, vout))
+            if vin[1] < min_vy or vout[1] >= vin[1] * 0.85 or drop < max(1.5, speed * 0.2) or ang > 125:
+                continue
+            candidates.append(dict(
+                type='bounce', source='side_ground_impulse',
+                frame=points[i]['f'], frame_exact=float(points[i]['f']),
+                t=origin + clock[i] / fps, image_xy=xy[i].tolist(),
+                confidence='medium',
+                features=dict(
+                    vy_in=float(vin[1]), vy_out=float(vout[1]),
+                    speed_in=speed, speed_out=float(np.linalg.norm(vout)),
+                    speed_ratio=float(np.linalg.norm(vout) / max(speed, 1e-6)),
+                    turn_deg=ang,
+                ),
+                _score=float(drop / max(speed, 1.0)),
+            ))
+    return _nms(candidates, key=lambda e: e['_score'], min_sep=2 * win)
+
+
+def _fit_ray(t_vals, xy_vals):
+    """Khớp đường thẳng x(t), y(t) bằng bình phương tối thiểu."""
+    A = np.column_stack([t_vals, np.ones_like(t_vals)])
+    cx, _, _, _ = np.linalg.lstsq(A, xy_vals[:, 0], rcond=None)
+    cy, _, _, _ = np.linalg.lstsq(A, xy_vals[:, 1], rcond=None)
+    # trả về điểm gốc (t=0) và vector vận tốc (vx, vy)
+    return np.array([cx[1], cy[1]], float), np.array([cx[0], cy[0]], float)
+
+
+def detect_exact_turn_bounces(ball, hits, fps, win=3, min_angle=32, min_speed=3.0):
+    """Chỉ dùng điểm bóng thật (state=='det') để lấy giao điểm 2 tia ngay đỉnh chạm đất."""
+    measured = [b for b in ball if b.get("state") == "det"]
+    hit_frames = [h["frame_exact"] for h in hits]
+    hit_sep = max(4, round(fps * 0.15))
+    cands = []
+
+    for seg in _segments(measured):
+        if len(seg) < 2 * win + 1:
+            continue
+        pts = [measured[idx] for idx in seg]
+        clock, origin = _time_axis(pts, fps)
+        f_arr = np.array([p["f"] for p in pts], float)
+        xy = np.array([[p["x"], p["y"]] for p in pts], float)
+
+        for i in range(win, len(pts) - win):
+            if any(abs(f_arr[i] - hf) <= hit_sep for hf in hit_frames):
+                continue
+
+            t0 = clock[i]
+            t_in = clock[i - win : i + 1] - t0
+            t_out = clock[i : i + win + 1] - t0
+            if t_in[-1] - t_in[0] <= 0 or t_out[-1] - t_out[0] <= 0:
+                continue
+
+            p_in, v_in = _fit_ray(t_in, xy[i - win : i + 1])
+            p_out, v_out = _fit_ray(t_out, xy[i : i + win + 1])
+            s_in, s_out = float(np.linalg.norm(v_in)), float(np.linalg.norm(v_out))
+            if s_in < min_speed or s_out < 1.0:
+                continue
+
+            ang = float(_angle_deg(v_in, v_out))
+            if ang < min_angle:
+                continue
+
+            # Tìm thời điểm s1, s2 gần giao điểm nhất giữa 2 tia: p_in + s1*v_in ≈ p_out + s2*v_out
+            M = np.column_stack([v_in, -v_out])
+            det = float(np.linalg.det(M))
+            if abs(det) > 1e-3:
+                s1, s2 = np.linalg.solve(M, p_out - p_in)
+                # Giới hạn giao điểm trong lân cận [-1.5, +1.5] frame quanh điểm i
+                if -1.5 <= s1 <= 1.5 and -1.5 <= s2 <= 1.5:
+                    pt_exact = 0.5 * ((p_in + s1 * v_in) + (p_out + s2 * v_out))
+                    dt_exact = 0.5 * (s1 + s2)
+                else:
+                    pt_exact, dt_exact = xy[i], 0.0
+            else:
+                pt_exact, dt_exact = xy[i], 0.0
+
+            f_exact = float(f_arr[i] + dt_exact)
+            t_exact = float(origin + (t0 + dt_exact) / fps)
+
+            cands.append({
+                "type": "bounce",
+                "source": "exact_turn",
+                "frame": int(round(f_exact)),
+                "frame_exact": f_exact,
+                "t": t_exact,
+                "image_xy": [float(pt_exact[0]), float(pt_exact[1])],
+                "confidence": "medium",
+                "features": {
+                    "turn_deg": round(ang, 2),
+                    "speed_in": round(s_in, 3),
+                    "speed_out": round(s_out, 3),
+                    "speed_ratio": round(s_out / max(s_in, 1e-6), 3),
+                    "vy_in": round(float(v_in[1]), 3),
+                    "vy_out": round(float(v_out[1]), 3),
+                },
+                "_score": float(ang / 180.0),
+            })
+    return _nms(cands, key=lambda c: c["_score"], min_sep=2 * win)
 
 
 # ------------------------------------------------------------------ vợt chạm bóng
@@ -577,24 +674,35 @@ def detect_foot_faults(hits, bounces, players, fps, foot_margin=0.10, rally_gap_
 # ------------------------------------------------------------------ tổng hợp 1 camera
 def compute_events(ball, players, H: CourtHomography | None, fps, view, cfg) -> list[dict]:
     e, c = cfg["analyze"]["events"], cfg["analyze"]["court"]
+    hits = paddle_hits(
+        ball, players, fps, e['hit_min_angle'], e['hit_accel_ratio'],
+        e['hit_min_speed'], infer_unseen=e.get('infer_unseen_hits', True), view=view,
+        max_occlusion_s=e.get('hit_max_occlusion_s', 0.45)
+    ) if players else []
+
+    min_turn = e.get("bounce_min_turn_angle", 32)
+    turns = detect_exact_turn_bounces(ball, hits, fps, e["bounce_win"], min_angle=min_turn, min_speed=e["hit_min_speed"])
+
     if view == "side":
         bounces = detect_bounces_vertical(ball, fps, e["bounce_win"], e["bounce_min_vy"], tuple(e["bounce_ratio"]))
-        # In a baseline perspective the ball can keep moving down the image
-        # after a bounce while its vertical speed drops sharply. It need not
-        # reverse its image-y direction. Ground verification still fits both
-        # measured legs and rejects racket turns and smooth airborne arcs.
-        forward=detect_side_ground_impulses(ball,fps,e['bounce_win'],e['bounce_min_vy'])
-        bounces=_nms(bounces+forward,key=lambda c:c['_score'],min_sep=2*e['bounce_win'])
+        forward = detect_side_ground_impulses(ball, fps, e['bounce_win'], e['bounce_min_vy'])
+        bounces = _nms(bounces + forward + turns, key=lambda item: item['_score'], min_sep=2 * e['bounce_win'])
     else:
         bounces = detect_bounces_speed_drop(ball, fps, e["bounce_win"], tuple(e["speed_drop_ratio"]), e["speed_drop_max_angle"])
-    hits = paddle_hits(ball, players, fps, e['hit_min_angle'], e['hit_accel_ratio'],
-                       e['hit_min_speed'], infer_unseen=e.get('infer_unseen_hits',True),view=view,
-                       max_occlusion_s=e.get('hit_max_occlusion_s',.45)) if players else []
-    # A half-volley can follow a real bounce within a few frames. Preserve the
-    # candidate for visual ground verification instead of erasing it by time.
-    for b in bounces:b['near_hit']=any(abs(b['frame_exact']-h['frame_exact'])<=3 for h in hits)
+        bounces = _nms(bounces + turns, key=lambda item: item['_score'], min_sep=2 * e['bounce_win'])
+
     for b in bounces:
+        b['near_hit'] = any(abs(b['frame_exact'] - h['frame_exact']) <= 3 for h in hits)
         b.pop("_score", None)
+
+    # Bộ lọc ML nhỏ (nếu chưa có models/bounce_clf.pkl thì tự động bỏ qua)
+    bounces = filter_bounces_with_ml(
+        bounces, ball, players, hits, fps,
+        model_path=e.get("bounce_model", "models/bounce_clf.pkl"),
+        threshold=e.get("bounce_model_threshold", 0.50),
+    )
+
+    for b in bounces:
         if H is not None:
             fit_error = H.meta.get('rms_cm')
             try:
@@ -603,17 +711,19 @@ def compute_events(ball, players, H: CourtHomography | None, fps, view, cfg) -> 
                 fit_ok = False
             if fit_ok:
                 b.update(line_call(H.image_to_court([b["image_xy"]])[0], c["contact_radius_m"], c["close_band_m"]))
-            else:
-                b.update(needs_review=True, line_call_reason='calibration_fit_error')
+        else:
+            b.update(needs_review=True, line_call_reason='calibration_fit_error')
+
     faults = detect_foot_faults(hits, bounces, players, fps, c["foot_margin_m"], c["rally_gap_s"]) if players else []
-    for fault in faults:fault.update(needs_review=True,confidence='candidate')
+    for fault in faults:
+        fault.update(needs_review=True, confidence='candidate')
+
     events = sorted(bounces + hits + faults, key=lambda x: x["frame_exact"])
     for ev in events:
         ev["frame_exact"] = round(ev["frame_exact"], 2)
         ev["t"] = round(ev["t"], 3)
         ev["image_xy"] = [round(v, 1) for v in ev["image_xy"]] if "image_xy" in ev else None
     return events
-
 
 # ------------------------------------------------------------------ ghép 2 camera
 def ball_position_at(ball, frame_exact, max_gap=3):

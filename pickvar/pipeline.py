@@ -12,7 +12,7 @@ from .calibration_registry import find_calibration
 from .court import COURT_L, COURT_W, CourtHomography
 from .detectors import BallDetector, PoseTracker
 from .events import compute_events
-from .near_court import NearCourtTracker, apply_near_half_calls
+from .near_court import NearCourtTracker, apply_near_half_calls, mark_side_net_contacts
 from .paddles import PaddleDetector, attach_paddles
 from .tracker import BallTracker, finalize_track
 from .video_io import video_info
@@ -157,7 +157,7 @@ def analyze_camera(video, cam, cfg, calib_path=None, ball_model=None, use_pose=T
     if pose and view == 'side' and not acfg.get('side_primary_view_only',True):
         if start_frame:pose.prepare_video(video,start_frame=start_frame,max_frames=max_frames)
         else:pose.prepare_video(video, max_frames=max_frames)
-    if pose and view == 'topdown' and acfg.get('player', {}).get('background_recovery', True):
+    if pose and acfg.get('player', {}).get('background_recovery', True):
         from .player_recovery import CourtForeground
         pose.foreground = CourtForeground.from_video(video, max_frames=max_frames)
 
@@ -233,7 +233,6 @@ def analyze_camera(video, cam, cfg, calib_path=None, ball_model=None, use_pose=T
             if view=='side':
                 detector.side_recovery.corners=pose.scene.corners if pose and pose.scene is not None else (near.current['corners'] if near and near.current else None)
                 detector.side_recovery.people=last_persons
-                if primary is not None and primary.changed:detector.side_recovery.previous=None
             tick = time.perf_counter()
             if duplicate:
                 dets=list(cached_dets);observations['identical_frames_reused']+=1
@@ -309,6 +308,7 @@ def analyze_camera(video, cam, cfg, calib_path=None, ball_model=None, use_pose=T
     events=consolidate_floor_contacts(estimate_floor_contacts(events,ball,fps,view,players),ball,fps)
     if near is not None:
         events=infer_shot_context(events,players,near.history,fps,ball)
+        if view=='side':events=mark_side_net_contacts(events,ball,near.history,fps)
         events=apply_play_faults(apply_near_half_calls(events,players,near.history,fps,cfg,automatic=True),stroke_faults=False,keep_dead_landings=True)
     check()
     elapsed = time.perf_counter()-started

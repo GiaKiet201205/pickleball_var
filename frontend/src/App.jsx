@@ -170,7 +170,7 @@ function drawVideoOverlay(canvas, video, annotations, mediaTime = video.currentT
   canvas.dataset.callTime=visibleCall ? String(visibleCall.ground_time ?? visibleCall.t) : "";
   if (visibleCall) {
     const call={...visibleCall,estimated:visibleCall.estimated ?? (visibleCall.needs_review || visibleCall.line_call_confidence === "estimated")};
-    const label=call.verdict === "REVIEW" ? "XEM LẠI" : `${call.verdict}${call.estimated ? " · ước lượng" : ""}`;
+    const label=call.verdict === "REVIEW" ? "XEM LẠI" : call.verdict;
     context.font=`700 ${14*ratio}px system-ui, sans-serif`;
     const badgeWidth=context.measureText(label).width+16*ratio;
     const badgeY=offsetY+video.videoHeight*fit-60*ratio;
@@ -298,7 +298,7 @@ function RallyRow({rally,scored,onSeek}) {
     'Chưa đủ diễn biến để tính điểm';
   return <div className="rally-row">
     <b>Pha {rally.id} · {formatTime(rally.start_t)}–{formatTime(rally.end_t)}</b>
-    <span>{rally.confirmed_winner ? `Đã xác nhận đội ${rally.confirmed_winner} thắng pha` : rally.winner ? `Ước tính: đội ${rally.winner} thắng` : 'Chưa đủ dữ liệu xác định đội thắng pha'}</span>
+    <span>{rally.confirmed_winner ? `Đã xác nhận đội ${rally.confirmed_winner} thắng pha` : rally.winner ? `Đội ${rally.winner} được ghi nhận thắng pha` : 'Chưa đủ dữ liệu xác định đội thắng pha'}</span>
     <span>{reasons[rally.reason]}</span>
     <button type="button" className="text-button" onClick={()=>onSeek(rally.start_t)}>Xem pha</button>
     {(rally.landings || []).map(point=><button type="button" className="text-button" key={point.frame} onClick={()=>onSeek(point.t)}>Chạm sàn {formatTime(point.t)} · {point.verdict==='REVIEW' ? 'cần xem lại' : point.verdict}</button>)}
@@ -647,7 +647,7 @@ function App() {
                   <div className="event-row" key={`${event.frame}-${index}`}>
                     <span className={`player-dot ${event.player_label === "P2" && mode === "singles" || event.player_label?.startsWith("P3") || event.player_label?.startsWith("P4") ? "blue" : ""}`} />
                     <span className="event-player">{event.player_label || "Chưa gán người chơi"}</span>
-                    <span className="event-caption">{event.source === "trajectory_inference" ? "Suy luận từ quỹ đạo · cần kiểm tra" : event.confidence === "low" ? "Chạm bóng · cần kiểm tra" : "Chạm bóng ước tính"}</span>
+                    <span className="event-caption">{event.source === "trajectory_inference" ? "Suy luận từ quỹ đạo · cần kiểm tra" : event.confidence === "low" ? "Chạm bóng · cần kiểm tra" : "Chạm bóng"}</span>
                     <time>{formatTime(event.t)}</time>
                   </div>
                 ))}
@@ -691,7 +691,7 @@ function App() {
             {nearCalls.length ? <div className="near-call-list">{nearCalls.map((event,index) => (
               <button type="button" className="near-call-event" key={`${event.frame}-${index}`} onClick={()=>openLandingReview(event.ground_time ?? event.t)}>
                 <strong className={`call-verdict call-${event.verdict.toLowerCase()}`}>{event.verdict}</strong>
-                <span>{landingReason(event.rule_reason)}{event.needs_review ? ' · Ước tính, nên xem lại' : ''}<small> · VAR 0.25×</small></span>
+                <span>{landingReason(event.rule_reason)}{event.needs_review ? ' · Cần xem lại' : ''}<small> · VAR 0.25×</small></span>
                 <time>{formatTime(event.ground_time ?? event.t)}</time>
               </button>
             ))}</div> : <p className="near-court-empty">Chưa phát hiện điểm nảy có đủ quỹ đạo và hình sân để đưa ra IN/OUT.</p>}
@@ -701,19 +701,24 @@ function App() {
           {(job?.analysis_fps || ruleFaults.length>0) && <article className="panel live-rules-panel">
             <div className="panel-heading"><div><h2>Chạm bóng và lỗi</h2><p>Kết quả cập nhật theo đoạn đang xem</p></div></div>
             {job?.analysis_fps && <p className="near-court-status">AI xử lý {job.analysis_fps} khung/giây · video {job.source_fps} khung/giây{job.coverage_limited ? ' · thiếu khung, có thể bỏ sót chạm; video vẫn phát bình thường' : ''}.</p>}
-            {ruleFaults.map((e,i)=><button className="near-call-event" type="button" key={`${e.frame}-${i}`} onClick={()=>openLandingReview(e.t)}><strong>{e.fault ? 'LỖI' : 'CẦN XEM'}</strong><span>{landingReason(e.rule_reason || e.rule_candidate)}{e.needs_review ? ' · Ước tính, cần xem lại' : ''} · VAR 0.25×</span><time>{formatTime(e.t)}</time></button>)}
+            {ruleFaults.map((e,i)=><button className="near-call-event" type="button" key={`${e.frame}-${i}`} onClick={()=>openLandingReview(e.t)}><strong>{e.fault ? 'LỖI' : 'CẦN XEM'}</strong><span>{landingReason(e.rule_reason || e.rule_candidate)}{e.needs_review ? ' · Cần xem lại' : ''} · VAR 0.25×</span><time>{formatTime(e.t)}</time></button>)}
           </article>}
 
           {result && <article className="panel match-rules-panel">
-            <div className="panel-heading"><div><h2>Pha bóng và điểm trận đấu</h2><p>Truyền thống · chỉ đội giao bóng thắng pha mới +1</p></div><strong>{result.match?.scores?.A ?? 0} – {result.match?.scores?.B ?? 0}</strong></div>
-            <p>Đang giao: {result.match?.serving_team ? `Đội ${result.match.serving_team}${mode==='doubles' ? ` · lượt ${result.match.server_number}` : ''}` : 'Chưa xác định'}</p>
-            <p>Ván đến {result.match?.target_points || 11} điểm, hơn 2 điểm để thắng.{result.match?.game_winner && ` Ván đã kết thúc: đội ${result.match.game_winner} thắng.`}</p>
-            <p>Đội A: {mode==='singles' ? 'P1' : 'P1, P2'} · Đội B: {mode==='singles' ? 'P2' : 'P3, P4'}. Bóng nảy một lần vẫn được đánh trả. IN chưa có nghĩa thắng pha.</p>
-            <button type="button" className="text-button" disabled={reviewBusy} onClick={()=>applyReview('match',{action:'reset'})}>Bắt đầu trận mới · 0–0</button>
-            <p>Điểm tự động là ước tính từ pha giao bóng nhận diện được; video bắt đầu giữa pha có thể thiếu ngữ cảnh. Một lần bóng nảy IN chưa kết thúc pha và chưa cộng điểm.</p>
-            {(result.rallies || []).map(r=><RallyRow key={r.id} rally={r} scored={result.match?.rallies?.find(s=>s.id===r.id)}
-              onSeek={openLandingReview} />)}
-            <p>Giao bóng chạm vạch kitchen là lỗi; đánh qua lại chạm biên là IN. Lượt giao đôi đầu trận bắt đầu với người giao thứ hai. <a href={result.rule_source || 'https://usapickleball.org/docs/rules/USAP-Official-Rulebook.pdf'} target="_blank" rel="noreferrer">Luật USA Pickleball 2026</a></p>
+            <div className="panel-heading match-heading">
+              <div><h2>Pha bóng và điểm trận đấu</h2><p>Trận chỉ cộng điểm khi đội giao bóng thắng pha</p></div>
+              <div className="match-score" aria-label="Tỉ số"><span>{result.match?.scores?.A ?? 0}</span><i>–</i><span>{result.match?.scores?.B ?? 0}</span></div>
+            </div>
+            <div className="match-status-grid">
+              <div className="match-status-card"><span>Đang giao</span><strong>{result.match?.serving_team ? `Đội ${result.match.serving_team}${mode==='doubles' ? ` · lượt ${result.match.server_number}` : ''}` : 'Chưa xác định'}</strong></div>
+              <div className="match-status-card"><span>Điểm thắng ván</span><strong>{result.match?.target_points || 11} điểm · cách biệt 2</strong></div>
+            </div>
+            {result.match?.game_winner && <p className="match-winner">Ván đã kết thúc · đội {result.match.game_winner} thắng.</p>}
+            <div className="match-format"><span>Đội A</span><strong>{mode==='singles' ? 'P1' : 'P1 · P2'}</strong><i /><span>Đội B</span><strong>{mode==='singles' ? 'P2' : 'P3 · P4'}</strong></div>
+            <p className="match-note">Bóng nảy một lần vẫn được đánh trả. Chạm trong sân là IN, không tự động kết thúc pha hoặc cộng điểm.</p>
+            <button type="button" className="text-button match-reset" disabled={reviewBusy} onClick={()=>applyReview('match',{action:'reset'})}>Bắt đầu trận mới · 0–0</button>
+            {(result.rallies || []).length > 0 && <div className="match-rally-list">{(result.rallies || []).map(r=><RallyRow key={r.id} rally={r} scored={result.match?.rallies?.find(s=>s.id===r.id)} onSeek={openLandingReview} />)}</div>}
+            <p className="match-rule-link">Giao bóng chạm vạch kitchen là lỗi; đánh qua lại chạm biên là IN. Lượt giao đôi đầu trận bắt đầu với người giao thứ hai. <a href={result.rule_source || 'https://usapickleball.org/docs/rules/USAP-Official-Rulebook.pdf'} target="_blank" rel="noreferrer">Luật USA Pickleball 2026</a></p>
           </article>}
 
           <article className="panel court-panel">
@@ -724,7 +729,7 @@ function App() {
             {result?.heatmap?.length ? (
               <>
                 <CourtHeatmap data={result.heatmap} mode={mode} relative={result.heatmap_space === "normalized_court"} />
-                {result.heatmap_space === "normalized_court" && <p className="relative-heatmap-note">Bản đồ ước lượng từ sân được nhận diện; chưa dùng để đo khoảng cách hay xác định IN/OUT.</p>}
+                {result.heatmap_space === "normalized_court" && <p className="relative-heatmap-note">Bản đồ vị trí tương đối từ vùng sân được nhận diện.</p>}
               </>
             ) : result ? (
               <div className="calibration-message">

@@ -17,9 +17,14 @@ class SideBallRecovery:
         gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
         previous=self.previous
         self.previous=gray
-        if previous is None or previous.shape!=gray.shape or np.abs(gray.astype(float)-previous).mean()>25:
+        if previous is None or previous.shape!=gray.shape:
             self.paths=[];self.active=None
             return []
+        # Bright scene cuts can leave the detector with stale ball paths.  A
+        # heavy threshold avoids clearing valid motion for ordinary replay fades.
+        if np.abs(gray.astype(float)-previous).mean()>45:
+            self.paths=[];self.active=None
+        
         height,width=gray.shape
         scale=max(.5,max(height,width)/1280)
         hsv=cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)

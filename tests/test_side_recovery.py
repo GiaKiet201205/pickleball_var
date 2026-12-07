@@ -58,9 +58,9 @@ class SideRecoveryTests(unittest.TestCase):
             detect_court_from_lines(frame,'topdown')
         detect.assert_called_once_with(frame,'topdown')
 
-    def test_automatic_side_close_call_requires_review_and_far_half_has_no_verdict(self):
+    def test_automatic_side_close_call_is_binary_and_far_half_has_no_verdict(self):
         helper=geometry.NearCourtTests();snap=helper.snapshot();snap[0].update(view='side',scope='near')
-        for x,y,expected in [(0,2,'REVIEW'),(3,2,'IN'),(-.5,2,'OUT'),(3,9,None)]:
+        for x,y,expected in [(0,2,'IN'),(3,2,'IN'),(-.5,2,'OUT'),(3,9,None)]:
             event=helper.bounce(x,y)
             called=apply_near_half_calls([event],{},snap,30,load_config(),automatic=True)[0]
             self.assertEqual(called.get('verdict'),expected)

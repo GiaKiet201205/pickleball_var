@@ -238,7 +238,7 @@ class PoseTracker:
         self.half = _use_half(device)
         self.tracker = PlayerTracker(max_missed=max_missed, new_track_conf=player_new_conf,
                                      max_players=player_count if view == 'topdown' else None,
-                                     hold_missed=hold_missed if view == 'topdown' else 0)
+                                     hold_missed=max(hold_missed, 8) if view == 'side' else hold_missed)
 
     @staticmethod
     def _nms(people, threshold=0.45):
