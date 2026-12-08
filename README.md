@@ -1,6 +1,6 @@
 # 🏓 Pickleball VAR – đồ án khởi đầu
 
-**Video-only court + bounce MVP:** [Quick start / hướng dẫn](docs/VIDEO_BOUNCE_MVP.md). Start the usual backend and frontend, select a video and click Phân tích video. The original video is played with canvas overlays. No new MP4 or JSON file is generated.
+**Video-only court + bounce MVP:** [Quick start / hướng dẫn](docs/VIDEO_BOUNCE_MVP.md). Start the usual backend and frontend, select a video in the original React UI to start analysis automatically. The original video is played with canvas overlays. No new MP4 or JSON file is generated.
 
 
 Hệ thống xem lại video hỗ trợ trọng tài Pickleball với **2 camera cố định**:
