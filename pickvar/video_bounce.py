@@ -279,12 +279,19 @@ def collect_contacts(points, shadows, snapshots, fps):
     return sorted(selected, key=lambda e: e["t"])
 
 
-def analyze_video(video, model, output, device=None, max_frames=0, allow_generic=False, court_only=False):
+def analyze_video(video, model=None, output=None, device=None, max_frames=0, allow_generic=False, court_only=False,
+                  progress=None, check_cancelled=None):
     from .detectors import BallDetector
     from .config import load_config, resolve
 
     cfg = load_config()["analyze"]
     model = Path(model) if model else resolve(cfg["ball_model"])
+    if not model.is_file() and not court_only and not allow_generic:
+        alternative = resolve(cfg.get("side_ball_model", "models/ball_side_primary.pt"))
+        if alternative.is_file():
+            model = alternative
+    check = check_cancelled or (lambda: None)
+    check()
     if not court_only and not model.is_file() and not allow_generic:
         raise FileNotFoundError(f"Ball weights not found: {model}. Supply --model or explicitly use --allow-generic.")
 
@@ -304,10 +311,11 @@ def analyze_video(video, model, output, device=None, max_frames=0, allow_generic
                 self.radii[(x,y)] = max(.5, min(x2-x1,y2-y1)/2)
             return out
 
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=True)
+    if output is not None:
+        output = Path(output)
+        output.mkdir(parents=True, exist_ok=True)
     cap = cv2.VideoCapture(str(video))
-    points, shadows, snapshots = [], {}, {}
+    points, shadows, snapshots, frame_times = [], {}, {}, []
     f, scene, previous, previous_small, current, last = 0, 0, None, None, None, -1
     last_time = -1.
     try:
@@ -318,8 +326,12 @@ def analyze_video(video, model, output, device=None, max_frames=0, allow_generic
             raise ValueError("Invalid video FPS")
         detector = None if court_only else MeasuredDetector(model, cfg["ball_imgsz"], cfg["ball_conf"], device)
         tracker = BallTracker(**cfg["tracker"])
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if max_frames:
+            total = min(total, max_frames) if total > 0 else max_frames
         interval = max(1, round(.5*fps))
         while not max_frames or f < max_frames:
+            check()
             ok, frame = cap.read()
             if not ok:
                 break
@@ -327,6 +339,7 @@ def analyze_video(video, model, output, device=None, max_frames=0, allow_generic
             if not math.isfinite(time) or time <= last_time:
                 time = max(f/fps, last_time+1/fps)
             last_time = time
+            frame_times.append(time)
             small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (64,36)).astype(float)
             cut = previous_small is not None and np.mean(abs(small-previous_small)) > 25
             previous_small = small
@@ -376,6 +389,8 @@ def analyze_video(video, model, output, device=None, max_frames=0, allow_generic
                     shadows[f] = ball_shadow(frame, [p["x"],p["y"]])
             previous = frame
             f += 1
+            if progress and (f == 1 or f % 10 == 0):
+                progress(f, total)
     finally:
         cap.release()
     if not f:
@@ -387,13 +402,15 @@ def analyze_video(video, model, output, device=None, max_frames=0, allow_generic
         if found is not None:
             found["scene"] = scene
         snapshots[f-1] = found
+    check()
     events = collect_contacts(points, shadows, snapshots, fps)
     result = dict(video=str(video), fps=fps, frames=f, model=detector.note if detector is not None else "court_only",
                   court_status="detected" if any(snapshots.values()) else "not_detected",
-                  court_projections=snapshots, ball=points, contacts=events,
+                  court_projections=snapshots, frame_times=frame_times, ball=points, contacts=events,
                   note="All contact points and court coordinates are unvalidated estimates; no IN/OUT.")
-    (output/"result.json").write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
-    render_video(video, output/"annotated.mp4", result)
+    if output is not None:
+        (output/"result.json").write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
+    check()
     return result
 
 
@@ -453,14 +470,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--video", required=True)
     parser.add_argument("--model", help="Path to trained ball YOLO weights")
-    parser.add_argument("--output", default="outputs/video_bounce")
+    parser.add_argument("--output", default=None, help="Optional JSON output directory; never writes MP4 unless --save-video")
+    parser.add_argument("--save-video", action="store_true", help="Explicitly render annotated MP4 (uses disk space)")
     parser.add_argument("--device")
     parser.add_argument("--court-only", action="store_true", help="Detect court without loading ball weights")
     parser.add_argument("--max-frames", type=int, default=0)
     parser.add_argument("--allow-generic", action="store_true", help="Explicit low-accuracy COCO fallback")
     args = parser.parse_args()
     result = analyze_video(args.video,args.model,args.output,args.device,args.max_frames,args.allow_generic,args.court_only)
-    print(f"Court: {result['court_status']} | candidates: {len(result['contacts'])} | {args.output}")
+    if args.save_video:
+        if not args.output:
+            parser.error("--save-video requires --output")
+        render_video(args.video, Path(args.output)/"annotated.mp4", result)
+    print(f"Court: {result['court_status']} | candidates: {len(result['contacts'])}")
 
 
 if __name__ == "__main__":
