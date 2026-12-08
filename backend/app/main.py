@@ -708,9 +708,9 @@ async def _dispatch_uploaded_analysis(job_id,video_path,*args):
 
 def _run_video_bounce(job_id, video_path, court_only):
     """Keep only numeric observations in RAM; never render or persist results."""
-    from pickvar.video_bounce import analyze_video
-    from pickvar.court import court_segments
     try:
+        from pickvar.video_bounce import analyze_video
+        from pickvar.court import court_segments
         _check_job_cancelled(job_id)
         _update_job(job_id, state='processing', stage='Đang nhận diện sân và bóng')
         def progress(frame, total):
