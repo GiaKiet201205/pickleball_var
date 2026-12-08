@@ -1,0 +1,455 @@
+"""Offline video-only court and bounce review. No line adjudication."""
+from __future__ import annotations
+
+import argparse
+import bisect
+import json
+import math
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .court import COURT_W, COURT_L, NVZ_Y0, NVZ_Y1, CourtHomography, court_segments
+from .court_detection import detect_court_from_lines, detect_top_court
+from .ground_contact import ball_shadow, shadow_contact_evidence
+from .tracker import BallTracker
+
+WORLD = np.float32([[0, COURT_L], [COURT_W, COURT_L], [COURT_W, 0], [0, 0]])
+
+
+def _paint_support(frame, h):
+    """Sample each painted line; do not count the net as floor paint."""
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (0, 0, 120), (179, 125, 255))
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    kernel = max(9, 2 * round(min(frame.shape[:2]) / 100) + 1)
+    contrast = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, np.ones((kernel, kernel), np.uint8))
+    mask[contrast < 9] = 0
+    radius = max(2, round(max(frame.shape[:2]) / 350))
+    mask = cv2.dilate(mask, np.ones((2 * radius + 1, 2 * radius + 1), np.uint8))
+    height, width = mask.shape
+    supports = {}
+    for i, (a, b) in enumerate(court_segments()):
+        if i == 4:
+            continue
+        pts = h.court_to_image(np.linspace(a, b, 120))
+        valid = (np.isfinite(pts).all(axis=1) & (pts[:, 0] >= 0) &
+                 (pts[:, 0] < width - 1) & (pts[:, 1] >= 0) & (pts[:, 1] < height - 1))
+        if valid.mean() < .35:
+            supports[i] = None
+            continue
+        p = np.rint(pts[valid]).astype(int)
+        supports[i] = float(np.mean(mask[p[:, 1], p[:, 0]] > 0))
+    return supports
+
+
+def validate_geometry(frame, corners, partial=False):
+    """Reject a rectangle without independent interior paint support.
+
+    Support is an image-space diagnostic, not calibrated metric accuracy.
+    """
+    corners = np.asarray(corners, np.float32)
+    if corners.shape != (4, 2) or not np.isfinite(corners).all():
+        return None
+    if not cv2.isContourConvex(corners) or abs(cv2.contourArea(corners)) < .035 * np.prod(frame.shape[:2]):
+        return None
+    try:
+        matrix = cv2.getPerspectiveTransform(corners, WORLD)
+        h = CourtHomography(matrix)
+        if not np.isfinite(matrix).all():
+            return None
+        # Reject a projective pole crossing the court (even for partial views).
+        denominators = np.column_stack((WORLD, np.ones(4))) @ h.Hinv[2]
+        if np.min(abs(denominators)) < 1e-9 or np.min(denominators) * np.max(denominators) <= 0:
+            return None
+        support = _paint_support(frame, h)
+    except (ValueError, cv2.error, np.linalg.LinAlgError):
+        return None
+    def good(i, minimum):
+        return support.get(i) is not None and support[i] >= minimum
+    if not (good(5, .45) and good(6, .45)):
+        return None
+    if partial:
+        if not (good(1, .45) and good(3, .45)):
+            return None
+    elif not (all(good(i, .45) for i in range(4)) and
+              (good(7, .40) or good(8, .40))):
+        return None
+    values = [v for v in support.values() if v is not None]
+    return dict(corners=corners.tolist(), H=matrix.tolist(),
+                paint_support={str(k): v for k, v in support.items()},
+                support_score=float(np.mean(values)), coverage="partial" if partial else "full")
+
+
+def detect_geometry(frame):
+    """Try existing court detectors with per-video image evidence, including rotated views."""
+    height, width = frame.shape[:2]
+    for rotations in (0, 1, 2, 3):
+        image = np.ascontiguousarray(np.rot90(frame, rotations))
+        candidates = []
+        for view, detector in (("perspective", detect_court_from_lines), ("overhead", detect_top_court)):
+            candidate = detector(image)
+            if candidate is None:
+                continue
+            corners = np.asarray(candidate.corners, np.float32)
+            x, y = corners.T.copy()
+            if rotations == 1:
+                corners = np.column_stack((width - 1 - y, x))
+            elif rotations == 2:
+                corners = np.column_stack((width - 1 - x, height - 1 - y))
+            elif rotations == 3:
+                corners = np.column_stack((y, height - 1 - x))
+            partial = bool(candidate.supports.get("side_on"))
+            result = validate_geometry(frame, corners, partial)
+            if result is not None:
+                result.update(view=view, orientation="side_on" if partial else "baseline",
+                              rotation=rotations, source="video_paint_estimate")
+                candidates.append(result)
+        if candidates:
+            return max(candidates, key=lambda c: c["support_score"])
+    return None
+
+
+def _aligned(previous, current):
+    """Keep the arbitrary A/B court orientation consistent across refreshes."""
+    if previous is None:
+        return current
+    a = np.asarray(previous["corners"], np.float32)
+    b = np.asarray(current["corners"], np.float32)
+    alternatives = (b, b[[1, 0, 3, 2]], b[[3, 2, 1, 0]], b[[2, 3, 0, 1]])
+    b = min(alternatives, key=lambda c: np.linalg.norm(c-a, axis=1).mean())
+    current = dict(current, corners=b.tolist(), H=cv2.getPerspectiveTransform(b, WORLD).tolist())
+    return current
+
+
+def geometry_at(snapshots, frame, fps):
+    """Only use fresh, bracketed geometry; never interpolate over a failed detection."""
+    keys = sorted(snapshots)
+    i = bisect.bisect_right(keys, frame) - 1
+    if i < 0:
+        return None
+    first = snapshots[keys[i]]
+    if first is None or frame - keys[i] > max(1, round(.5*fps)):
+        return None
+    if frame == keys[i]:
+        return first
+    if i+1 >= len(keys):
+        return None
+    last = snapshots[keys[i+1]]
+    if last is None or last["scene"] != first["scene"] or last["view"] != first["view"]:
+        return None
+    if keys[i+1]-keys[i] > max(1, round(.5*fps)):
+        return None
+    a, b = np.asarray(first["corners"], np.float32), np.asarray(last["corners"], np.float32)
+    if np.linalg.norm(a-b, axis=1).max() > max(3., .015*np.linalg.norm(np.ptp(a, axis=0))):
+        return None
+    alpha = (frame-keys[i])/(keys[i+1]-keys[i])
+    corners = a+(b-a)*alpha
+    return dict(first, corners=corners.tolist(),
+                H=cv2.getPerspectiveTransform(corners, WORLD).tolist(),
+                coverage="partial" if "partial" in (first["coverage"], last["coverage"]) else "full")
+
+
+def fit_bounce_candidates(points, fps, overhead=False):
+    """Find a measured two-leg impulse, not an interpolated or predicted extremum.
+
+    Fits in image space. A racket strike can resemble an impact, so this is a
+    candidate only. At overhead angles a sharp slowdown may be observable.
+    """
+    points = [p for p in points if p.get("state") == "det"]
+    results = []
+    for i in range(3, len(points)-2):
+        s = points[i-3:i+3]
+        if len({(p["seg"], p.get("scene", 0)) for p in s}) != 1:
+            continue
+        frames = np.asarray([p["f"] for p in s], float)
+        if np.any(np.diff(frames) <= 0) or np.max(np.diff(frames)) > max(2, round(.05*fps)):
+            continue
+        times = np.asarray([p.get("t", p["f"]/fps) for p in s], float)
+        if np.any(np.diff(times) <= 0) or times[-1]-times[0] > max(.30, 5/fps):
+            continue
+        t = (times-times[2])*fps
+        xy = np.asarray([[p["x"], p["y"]] for p in s], float)
+        if not np.isfinite(xy).all():
+            continue
+        vin, a = np.polyfit(t[:3], xy[:3], 1)
+        vout, b = np.polyfit(t[3:], xy[3:], 1)
+        speed, out = np.linalg.norm(vin), np.linalg.norm(vout)
+        if min(speed, out) < .5 or speed < 1.5:
+            continue
+        impulse = vin-vout
+        if overhead:
+            if not (.25 < out/speed < .83 and np.dot(vin, vout)/(speed*out) > .87):
+                continue
+        elif not (vin[1] > .65 and vout[1] < vin[1]*.65 and
+                  impulse[1] > max(.85, .28*speed) and
+                  abs(impulse[0]) < max(1.5, .55*speed)):
+            continue
+        tau = -float(np.dot(a-b, impulse))/max(1e-9, float(np.dot(impulse, impulse)))
+        if not 0 <= tau <= t[3]:
+            continue
+        pin, pout = a+tau*vin, b+tau*vout
+        miss = float(np.linalg.norm(pin-pout))
+        residual = np.linalg.norm(xy-np.vstack((t[:3,None]*vin+a, t[3:,None]*vout+b)), axis=1)
+        if miss > max(2.5, .45*speed) or max(residual) > max(2., .25*speed):
+            continue
+        smooth = np.polyval(np.polyfit(t, xy[:,0], 2), t), np.polyval(np.polyfit(t, xy[:,1], 2), t)
+        smooth_error = float(np.mean(np.sum((xy-np.column_stack(smooth))**2, axis=1)))
+        split_error = float(np.mean(residual**2))
+        if smooth_error < 1.5*split_error+.25:
+            continue
+        frame = float(np.interp(tau, t, frames))
+        centre = (pin+pout)/2
+        radii = [p["radius_px"] for p in s if p.get("radius_px") is not None]
+        radius = float(np.median(radii)) if len(radii) >= 3 else None
+        results.append(dict(frame_exact=frame, frame=round(frame), t=float(times[2]+tau/fps),
+                            ball_center_px=centre.tolist(), radius_px=radius, scene=s[0].get("scene", 0),
+                            ground_evidence="measured_flight_impulse", ground_contact="candidate",
+                            fit_residual_px=max(miss/2, float(max(residual))),
+                            strength=smooth_error/(split_error+.25)))
+    return results
+
+
+def collect_contacts(points, shadows, snapshots, fps):
+    by_scene = {}
+    for p in points:
+        by_scene.setdefault(p["scene"], []).append(p)
+    candidates = []
+    for scene, group in by_scene.items():
+        # The actual court at the event decides which trajectory hypothesis is applicable.
+        for overhead in (False, True):
+            for e in fit_bounce_candidates(group, fps, overhead):
+                g = geometry_at(snapshots, e["frame_exact"], fps)
+                if g is None and overhead:
+                    continue
+                if g is not None and (g["view"] == "overhead") != overhead:
+                    continue
+                candidates.append(e)
+        measured = {p["f"]: p for p in group if p["state"] == "det"}
+        for f, p in measured.items():
+            for delta in sorted({1, max(2, round(.07*fps))}):
+                before, after = measured.get(f-delta), measured.get(f+delta)
+                if before is None or after is None or not before["seg"] == p["seg"] == after["seg"]:
+                    continue
+                if shadow_contact_evidence([shadows.get(k) for k in (f-delta,f,f+delta)]) != "confirmed":
+                    continue
+                near = min((e for e in candidates if e["scene"] == scene and abs(e["frame_exact"]-f) <= max(2, .08*fps)),
+                           key=lambda e: abs(e["frame_exact"]-f), default=None)
+                if near is not None:
+                    near.update(ground_evidence="flight_impulse_and_shadow", ground_contact="shadow_supported")
+                else:
+                    candidates.append(dict(frame_exact=float(f), frame=f, t=p["t"], scene=scene,
+                                           ball_center_px=[p["x"],p["y"]], radius_px=p.get("radius_px"),
+                                           ground_contact="shadow_supported", ground_evidence="shadow_convergence",
+                                           fit_residual_px=None, strength=0.))
+                break
+    # Prefer actual evidence, then the better of overlapping fits.
+    selected = []
+    for e in sorted(candidates, key=lambda e: (e["ground_contact"] == "shadow_supported", e["strength"]), reverse=True):
+        if any(e["scene"] == old["scene"] and abs(e["t"]-old["t"]) < .12 for old in selected):
+            continue
+        g = geometry_at(snapshots, e["frame_exact"], fps)
+        x, y = e["ball_center_px"]
+        radius = e["radius_px"]
+        e.update(contact_px=None, court_xy_estimate_m=None, needs_review=True,
+                 court_status="unavailable" if g is None else g["coverage"])
+        if g is not None:
+            # Bottom of measured ball box is only an image approximation in
+            # conventional views. No 3D/radius correction is claimed.
+            if g["view"] == "perspective" and radius is not None:
+                # Infer approximate image-down direction from image rotation.
+                dx, dy = ((0,1), (-1,0), (0,-1), (1,0))[g["rotation"]]
+                e["contact_px"] = [x+dx*radius, y+dy*radius]
+                e["point_method"] = "ball_box_bottom_proxy"
+            elif g["view"] == "overhead":
+                e["contact_px"] = [x, y]
+                e["point_method"] = "overhead_center_proxy"
+            if e["contact_px"] is not None:
+                h = CourtHomography(g["H"])
+                q = h.image_to_court([e["contact_px"]])[0]
+                if np.isfinite(q).all() and -COURT_W <= q[0] <= 2*COURT_W and -COURT_L <= q[1] <= 2*COURT_L:
+                    e["court_xy_estimate_m"] = q.tolist()
+        selected.append(e)
+    return sorted(selected, key=lambda e: e["t"])
+
+
+def analyze_video(video, model, output, device=None, max_frames=0, allow_generic=False):
+    from .detectors import BallDetector
+    from .config import load_config, resolve
+
+    cfg = load_config()["analyze"]
+    model = Path(model) if model else resolve(cfg["ball_model"])
+    if not model.is_file() and not allow_generic:
+        raise FileNotFoundError(f"Ball weights not found: {model}. Supply --model or explicitly use --allow-generic.")
+
+    class MeasuredDetector(BallDetector):
+        def _predict(self, frame, imgsz):
+            kw = dict(imgsz=imgsz, conf=self.conf, verbose=False, max_det=10, classes=self.classes)
+            if self.half:
+                kw["half"] = True
+            if self.device:
+                kw["device"] = self.device
+            self.radii = {}
+            out = []
+            for box in self.model.predict(frame, **kw)[0].boxes:
+                x1,y1,x2,y2 = box.xyxy[0].tolist()
+                x,y = (x1+x2)/2,(y1+y2)/2
+                out.append((x,y,float(box.conf[0])))
+                self.radii[(x,y)] = max(.5, min(x2-x1,y2-y1)/2)
+            return out
+
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    cap = cv2.VideoCapture(str(video))
+    points, shadows, snapshots = [], {}, {}
+    f, scene, previous, previous_small, current, last = 0, 0, None, None, None, -1
+    last_time = -1.
+    try:
+        if not cap.isOpened():
+            raise ValueError(f"Cannot open video: {video}")
+        fps = float(cap.get(cv2.CAP_PROP_FPS))
+        if not math.isfinite(fps) or fps <= 0:
+            raise ValueError("Invalid video FPS")
+        detector = MeasuredDetector(model, cfg["ball_imgsz"], cfg["ball_conf"], device)
+        tracker = BallTracker(**cfg["tracker"])
+        interval = max(1, round(.5*fps))
+        while not max_frames or f < max_frames:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            time = cap.get(cv2.CAP_PROP_POS_MSEC)/1000
+            if not math.isfinite(time) or time <= last_time:
+                time = max(f/fps, last_time+1/fps)
+            last_time = time
+            small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (64,36)).astype(float)
+            cut = previous_small is not None and np.mean(abs(small-previous_small)) > 25
+            previous_small = small
+            if cut:
+                scene += 1
+                tracker = BallTracker(**cfg["tracker"])
+                current = None
+                previous = None
+                last = -1
+            if cut or f % interval == 0:
+                found = detect_geometry(frame)
+                if found is not None:
+                    found = _aligned(current, found)
+                    if current is not None:
+                        a,b = np.asarray(current["corners"]),np.asarray(found["corners"])
+                        if np.linalg.norm(a-b, axis=1).max() > max(3., .015*np.linalg.norm(np.ptp(a,axis=0))):
+                            scene += 1
+                            tracker = BallTracker(**cfg["tracker"])
+                            previous = None
+                            last = -1
+                    found["scene"] = scene
+                elif current is not None:
+                    scene += 1
+                    tracker = BallTracker(**cfg["tracker"])
+                    previous = None
+                    last = -1
+                current = found
+                snapshots[f] = current
+            if previous is None or not np.array_equal(frame, previous):
+                if last >= 0 and f-last > max(2, round(.05*fps)):
+                    # Do not connect tracks across a frozen segment.
+                    scene += 1
+                    tracker = BallTracker(**cfg["tracker"])
+                    if current is not None:
+                        current = dict(current, scene=scene)
+                    snapshots[f] = current
+                p = tracker.update(f, detector(frame), dt=max(1,f-last) if last >= 0 else 1)
+                last = f
+                if p is not None and p["state"] == "det":
+                    p.update(t=time, scene=scene, radius_px=detector.radii.get((p["x"],p["y"])))
+                    points.append(p)
+                    shadows[f] = ball_shadow(frame, [p["x"],p["y"]])
+            previous = frame
+            f += 1
+    finally:
+        cap.release()
+    if not f:
+        raise ValueError("No readable video frames")
+    # No future observation beyond the last frame: don't extrapolate.
+    if (f-1) not in snapshots:
+        found = detect_geometry(previous)
+        found = _aligned(current, found) if found is not None else None
+        if found is not None:
+            found["scene"] = scene
+        snapshots[f-1] = found
+    events = collect_contacts(points, shadows, snapshots, fps)
+    result = dict(video=str(video), fps=fps, frames=f, model=detector.note,
+                  court_status="detected" if any(snapshots.values()) else "not_detected",
+                  court_projections=snapshots, ball=points, contacts=events,
+                  note="All contact points and court coordinates are unvalidated estimates; no IN/OUT.")
+    (output/"result.json").write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf-8")
+    render_video(video, output/"annotated.mp4", result)
+    return result
+
+
+def render_video(video, output, result):
+    cap = cv2.VideoCapture(str(video))
+    writer = None
+    try:
+        points = {p["f"]:p for p in result["ball"]}
+        contacts = {}
+        for e in result["contacts"]:
+            contacts.setdefault(e["frame"], []).append(e)
+        fps = result["fps"]
+        for f in range(result["frames"]):
+            ok, image = cap.read()
+            if not ok:
+                raise IOError("Video ended during rendering")
+            if writer is None:
+                writer = cv2.VideoWriter(str(output), cv2.VideoWriter_fourcc(*"mp4v"), fps,
+                                         (image.shape[1],image.shape[0]))
+                if not writer.isOpened():
+                    raise IOError("Cannot create annotated MP4")
+            g = geometry_at(result["court_projections"], f, fps)
+            if g is not None:
+                h = CourtHomography(g["H"])
+                # Clip segments before integer conversion for partial courts.
+                for a,b in court_segments():
+                    xy = h.court_to_image([a,b])
+                    if np.isfinite(xy).all() and np.max(abs(xy)) < 1e6:
+                        ok,p1,p2 = cv2.clipLine((0,0,image.shape[1],image.shape[0]),
+                                               tuple(np.rint(xy[0]).astype(int)),tuple(np.rint(xy[1]).astype(int)))
+                        if ok:
+                            cv2.line(image,p1,p2,(0,255,255),2,cv2.LINE_AA)
+            status = "COURT ESTIMATE" if g is not None else "COURT UNAVAILABLE"
+            cv2.putText(image,status,(15,28),cv2.FONT_HERSHEY_SIMPLEX,.65,(0,255,255),2)
+            p = points.get(f)
+            if p:
+                cv2.circle(image,(round(p["x"]),round(p["y"])),max(4,round(p["radius_px"] or 4)),(0,255,0),2)
+            # Keep a short marker on the same scene, never across a cut.
+            for k in range(max(0,f-round(.30*fps)),f+1):
+                for e in contacts.get(k,[]):
+                    if k != f and (g is None or g["scene"] != e["scene"]):
+                        continue
+                    xy = e["contact_px"] or e["ball_center_px"]
+                    x,y = map(round,xy)
+                    cv2.drawMarker(image,(x,y),(0,0,255),cv2.MARKER_CROSS,20,2)
+                    label = "BOUNCE EST." if e["contact_px"] else "POSSIBLE IMPACT (CENTER)"
+                    cv2.putText(image,label,(max(0,x-80),max(48,y-12)),cv2.FONT_HERSHEY_SIMPLEX,.55,(0,0,255),2)
+            writer.write(image)
+    finally:
+        cap.release()
+        if writer is not None:
+            writer.release()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--video", required=True)
+    parser.add_argument("--model", help="Path to trained ball YOLO weights")
+    parser.add_argument("--output", default="outputs/video_bounce")
+    parser.add_argument("--device")
+    parser.add_argument("--max-frames", type=int, default=0)
+    parser.add_argument("--allow-generic", action="store_true", help="Explicit low-accuracy COCO fallback")
+    args = parser.parse_args()
+    result = analyze_video(args.video,args.model,args.output,args.device,args.max_frames,args.allow_generic)
+    print(f"Court: {result['court_status']} | candidates: {len(result['contacts'])} | {args.output}")
+
+
+if __name__ == "__main__":
+    main()
