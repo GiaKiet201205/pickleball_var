@@ -59,6 +59,8 @@ def main():
         only = next(iter(result["cams"].values()))
         result["fused"] = [{"t": e["t"], "source": only["meta"]["cam"], "final": {k: e[k] for k in ("court_xy", "verdict", "signed_dist_m", "close_call") if k in e},
                             "confidence": e["confidence"]} for e in only["events"] if e["type"] == "bounce" and "verdict" in e]
+    if cfg["analyze"]["court"].get("strict_var", False):
+        result["var_mode"] = "strict_review_only"
     save_json(result, out / "result.json")
     if a.sqlite:
         save_sqlite(result, out / "match.db", a.name)
