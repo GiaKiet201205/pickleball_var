@@ -754,12 +754,14 @@ def fuse_cams(side: dict, top: dict, H_side, H_top, offset_s: float, cfg) -> lis
         final = res_top if (fz["prefer"] == "top" and res_top) else (res_side or res_top)
         item = {"t": t, "source": "side+top" if res_top else "side", "side": res_side or None, "top": res_top,
                 "final": final, "confidence": e["confidence"]}
-        if res_side and res_top:
+        if res_side and res_top and "court_xy" in res_side and "verdict" in res_side:
             d = float(np.hypot(res_side["court_xy"][0] - res_top["court_xy"][0], res_side["court_xy"][1] - res_top["court_xy"][1]))
             item["disagreement_m"] = round(d, 3)
             item["cameras_agree"] = d <= fz["agree_tol_m"] and res_side["verdict"] == res_top["verdict"]
             if not item["cameras_agree"]:
                 item["needs_review"] = True
+        else:
+            item.update(cameras_agree=False, needs_review=True)
         out.append(item)
     for j, tb in enumerate(top_b):
         if j not in used_top:
