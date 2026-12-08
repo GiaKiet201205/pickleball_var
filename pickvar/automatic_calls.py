@@ -1,6 +1,7 @@
 """Automatic, reviewable estimates; never turn every trajectory bend into a bounce."""
 import bisect
 import numpy as np
+from .ground_contact import ball_hidden_by_person
 from .court import CourtHomography, COURT_W, COURT_L, NET_Y
 
 
@@ -47,8 +48,8 @@ def curved_side_landings(ball,events,players,fps,motion_samples=None):
                 if left and right and abs(float(np.dot(left['axis'],right['axis'])))>.94:continue
         if any(abs(e['t']-t)<.12 and np.linalg.norm(point-np.asarray(e.get('image_xy',point)))<max(20,speed*.5) for e in hits):continue
         nearby=keys[max(0,bisect.bisect_left(keys,frame)-1):bisect.bisect_right(keys,frame+1)]
-        if any(a-(c-a)*.25<=point[0]<=c+(c-a)*.25 and b-(d-b)*.15<=point[1]<d-(d-b)*.3
-               for key in nearby if abs(key-frame)<=2 for p in players[key] for a,b,c,d in [p['bbox']]):continue
+        if any(ball_hidden_by_person(point,p['bbox'],p.get('kpts'))
+               for key in nearby if abs(key-frame)<=2 for p in players[key]):continue
         result.append(dict(type='bounce',source='curved_side_floor',frame=round(frame),frame_exact=frame,t=t,
                            image_xy=point.tolist(),ground_frame=frame,ground_time=t,ground_contact='estimated',
                            ground_evidence='ballistic_velocity_impulse',image_uncertainty_px=miss/2,needs_review=True,confidence='low',floor_strength=float(delta[1]/speed)))
@@ -94,8 +95,8 @@ def fitted_side_landings(ball,events,players,fps,motion_samples=None):
             frame=float(np.interp(dt,ts,[p['f'] for p in samples]));time=samples[count-1].get('t',samples[count-1]['f']/fps)+dt/fps
             if any(abs(e['t']-time)<.12 and np.linalg.norm(point-np.asarray(e.get('image_xy',point)))<max(20,speed*.5) for e in hits):continue
             nearby=keys[max(0,bisect.bisect_left(keys,frame)-1):bisect.bisect_right(keys,frame+1)]
-            if any(a-(c-a)*.25<=point[0]<=c+(c-a)*.25 and b-(d-b)*.15<=point[1]<d-(d-b)*.3
-                   for key in nearby if abs(key-frame)<=2 for p in players[key] for a,b,c,d in [p['bbox']]):continue
+            if any(ball_hidden_by_person(point,p['bbox'],p.get('kpts'))
+                   for key in nearby if abs(key-frame)<=2 for p in players[key]):continue
             result.append(dict(type='bounce',source='fitted_side_floor',frame=round(frame),frame_exact=frame,t=float(time),
                                image_xy=point.tolist(),ground_frame=frame,ground_time=float(time),ground_contact='estimated',
                                ground_evidence='measured_flight_break',needs_review=True,confidence='low',
@@ -116,8 +117,8 @@ def estimate_floor_contacts(events, ball, fps, view, players=None):
         if view=='side' and pkeys:
             pi=bisect.bisect_left(pkeys,f)
             nearby=[k for k in pkeys[max(0,pi-1):pi+1] if abs(k-f)<=2]
-            if any(a-(c-a)*.25<=point[0]<=c+(c-a)*.25 and b-(d-b)*.15<=point[1]<d-(d-b)*.3
-                   for k in nearby for p in people[k] for a,b,c,d in [p['bbox']]):
+            if any(ball_hidden_by_person(point,p['bbox'],p.get('kpts'))
+                   for k in nearby for p in people[k]):
                 e.update(ground_contact='rejected',ground_evidence='airborne_near_player');continue
         # A racket turn is not a floor bounce. Shadow-confirmed half volleys
         # have already passed the separate visual verifier above.
@@ -146,7 +147,12 @@ def estimate_floor_contacts(events, ball, fps, view, players=None):
             forward_impact=(e.get('source')=='side_ground_impulse' and .2<out/speed<1.4 and angle<60 and
                             vout[1]<vin[1]*.8 and vin[1]-vout[1]>max(2,speed*.2) and
                             abs(vout[0]-vin[0])<max(2,speed*.5))
-            plausible=vin[1]>.7 and (vout[1]<-.3 or forward_impact) and abs(vout[0]-vin[0])<max(2,speed*.75)
+            # No person in reach (detected upstream): a strong image-y collapse is a floor turn
+            # whatever the lateral change is (angled bounce, spin, perspective).
+            isolated_impact=(e.get('source')=='side_isolated_floor' and vout[1]<vin[1]*.65 and
+                             vin[1]-vout[1]>max(2,speed*.25))
+            plausible=vin[1]>.7 and (isolated_impact or ((vout[1]<-.3 or forward_impact) and
+                                                         abs(vout[0]-vin[0])<max(2,speed*.75)))
         if not plausible:continue
         # A smooth airborne apex/gradual perspective slowdown fits a parabola;
         # an impact produces a sharper break between two observed legs.

@@ -67,12 +67,10 @@ class Overlay:
         for ev in self.events:
             if 0 <= f - ev["frame"] <= self.hold:
                 if ev["type"] == "bounce":
-                    if ev.get('ground_contact') not in ('confirmed', 'estimated'):
-                        continue
+                    if ev.get('ground_contact')!='confirmed':continue
                     v = ev.get("verdict", "?")
                     col = (0, 200, 0) if v == "IN" else (0, 0, 255) if v == "OUT" else (200, 200, 200)
-                    est = " (est)" if ev.get("ground_contact") == "estimated" else ""
-                    txt = f"BOUNCE {v}" + (" (close)" if ev.get("close_call") else "") + est
+                    txt = f"BOUNCE {v}" + (" (close)" if ev.get("close_call") else "")
                 elif ev["type"] == "hit":
                     txt, col = f"HIT P{ev['player_id']}", (255, 200, 0)
                 else:

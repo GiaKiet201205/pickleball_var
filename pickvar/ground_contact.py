@@ -4,6 +4,26 @@ import cv2
 import numpy as np
 
 
+def ball_hidden_by_person(point,bbox,kpts=None):
+    """True only when the ball is plausibly in the air against the player's body/hand.
+
+    The old test used the bbox widened by 25-30% on each side and everything above
+    30% of its height from the bottom. A foreground player in a baseline view has a
+    huge bbox, so that region also covered floor bounces landing beside the feet
+    (the ball is higher in the image because it is farther from the camera, not
+    because it is airborne). Use the body box itself plus a reach around the hands;
+    anything outside is a floor candidate and goes on to the trajectory tests.
+    """
+    x,y=float(point[0]),float(point[1]);a,b,c,d=map(float,bbox)
+    w,h=max(c-a,1.),max(d-b,1.)
+    if a-.05*w<=x<=c+.05*w and b-.10*h<=y<d-.30*h:return True
+    size=max(w,h)
+    for index in (9,10):
+        if kpts is not None and len(kpts)>index and kpts[index][2]>=.5:
+            if np.hypot(x-kpts[index][0],y-kpts[index][1])<=max(8.,.10*size):return True
+    return False
+
+
 def ball_blur_axis(frame,point):
     """Measure an elongated ball image; a round/occluded blob has no axis."""
     x,y=map(int,map(round,point));left,top=max(0,x-26),max(0,y-26)
@@ -45,7 +65,7 @@ def ball_shadow(frame,point):
     centre=centres[index];area=stats[index,4];radius=max(1.5,min(12.,np.sqrt(area/np.pi)))
     gray=cv2.cvtColor(patch,cv2.COLOR_BGR2GRAY)
     background=float(np.median(gray))
-    if background<45:return None
+    if background<30:return None
     dark=(gray<background*.6).astype(np.uint8)
     n,_,stats,centres=cv2.connectedComponentsWithStats(dark)
     shadows=[i for i in range(1,n) if 2<=stats[i,4]<=max(12,area*4) and
@@ -85,8 +105,7 @@ def verify_ground_contacts(video,events,ball,players,fps,view,visual_samples=Non
                 options=[k for k in keys[max(0,index-1):index+1] if abs(k-f)<=2]
                 for key in options:
                     for p in players[key]:
-                        a,b,c,d=p['bbox'];x,y=item['image_xy'];height=d-b
-                        if a-(c-a)*.25<=x<=c+(c-a)*.25 and b-height*.15<=y<d-height*.3:
+                        if ball_hidden_by_person(item['image_xy'],p['bbox'],p.get('kpts')):
                             item.update(ground_contact='rejected',ground_evidence='airborne_near_player')
             if item['ground_contact']=='unconfirmed':
                 delta=max(2,round(fps*.07));samples=[]

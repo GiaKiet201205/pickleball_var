@@ -6,8 +6,6 @@
 from __future__ import annotations
 import bisect
 import math
-from .bounce_classifier import filter_bounces_with_ml
-
 
 import numpy as np
 
@@ -122,122 +120,109 @@ def detect_bounces_speed_drop(ball, fps, win=3, ratio_range=(0.45, 0.9), max_ang
     return _nms(cands, key=lambda c: c["_score"], min_sep=2 * win)
 
 
-def detect_side_ground_impulses(ball, fps, win=3, min_vy=1.5):
-    """Bắt pha chạm đất theo góc phối cảnh khi vy giảm đột ngột hoặc bẻ ngang."""
-    candidates = []
+def detect_side_ground_impulses(ball,fps,win=3,min_vy=1.5):
+    """A perspective bounce can reduce image-y velocity without reversing it."""
+    candidates=[]
     for segment in _segments(ball):
-        points = [ball[k] for k in segment]
-        if len(points) < 2 * win + 1:
-            continue
-        clock, origin = _time_axis(points, fps)
-        xy = np.array([[p['x'], p['y']] for p in points], float)
-        for i in range(win, len(points) - win):
-            left, right = clock[i] - clock[i - win], clock[i + win] - clock[i]
-            if min(left, right) <= 0:
-                continue
-            vin = (xy[i] - xy[i - win]) / left
-            vout = (xy[i + win] - xy[i]) / right
-            speed = float(np.linalg.norm(vin))
-            drop = float(vin[1] - vout[1])
-            ang = float(_angle_deg(vin, vout))
-            if vin[1] < min_vy or vout[1] >= vin[1] * 0.85 or drop < max(1.5, speed * 0.2) or ang > 125:
-                continue
-            candidates.append(dict(
-                type='bounce', source='side_ground_impulse',
-                frame=points[i]['f'], frame_exact=float(points[i]['f']),
-                t=origin + clock[i] / fps, image_xy=xy[i].tolist(),
-                confidence='medium',
-                features=dict(
-                    vy_in=float(vin[1]), vy_out=float(vout[1]),
-                    speed_in=speed, speed_out=float(np.linalg.norm(vout)),
-                    speed_ratio=float(np.linalg.norm(vout) / max(speed, 1e-6)),
-                    turn_deg=ang,
-                ),
-                _score=float(drop / max(speed, 1.0)),
-            ))
-    return _nms(candidates, key=lambda e: e['_score'], min_sep=2 * win)
+        points=[ball[k] for k in segment]
+        if len(points)<2*win+1:continue
+        clock,origin=_time_axis(points,fps)
+        xy=np.array([[p['x'],p['y']] for p in points])
+        for i in range(win,len(points)-win):
+            left,right=clock[i]-clock[i-win],clock[i+win]-clock[i]
+            if min(left,right)<=0:continue
+            vin=(xy[i]-xy[i-win])/left;vout=(xy[i+win]-xy[i])/right
+            speed=np.linalg.norm(vin);drop=vin[1]-vout[1]
+            if (vin[1]<min_vy or vout[1]>=vin[1]*.8 or drop<max(2.,speed*.2) or
+                _angle_deg(vin,vout)>60 or abs(vout[0]-vin[0])>max(2.,speed*.5)):continue
+            if vin[0]*vout[0]<0 and min(abs(vin[0]),abs(vout[0]))>speed*.15:continue
+            candidates.append(dict(type='bounce',source='side_ground_impulse',frame=points[i]['f'],
+                                   frame_exact=float(points[i]['f']),t=origin+clock[i]/fps,
+                                   image_xy=xy[i].tolist(),confidence='low',
+                                   features=dict(vy_in=float(vin[1]),vy_out=float(vout[1])),_score=float(drop/max(speed,1.))))
+    return _nms(candidates,key=lambda e:e['_score'],min_sep=2*win)
 
 
-def _fit_ray(t_vals, xy_vals):
-    """Khớp đường thẳng x(t), y(t) bằng bình phương tối thiểu."""
-    A = np.column_stack([t_vals, np.ones_like(t_vals)])
-    cx, _, _, _ = np.linalg.lstsq(A, xy_vals[:, 0], rcond=None)
-    cy, _, _, _ = np.linalg.lstsq(A, xy_vals[:, 1], rcond=None)
-    # trả về điểm gốc (t=0) và vector vận tốc (vx, vy)
-    return np.array([cx[1], cy[1]], float), np.array([cx[0], cy[0]], float)
+# ------------------------------------------------------------------ paddle hand / isolation helpers
+def _paddle_hand(players,keys,pid,frame,fps,window_s=2.):
+    """Wrist index (9 or 10) that really holds this player's paddle, from recent
+    paddle faces owned by the player. None when the evidence is not clear.
+
+    A bare 'either wrist is near the ball' test also fires for the free hand
+    reaching toward a ball that just bounced beside the player's feet.
+    """
+    span=max(3,round(fps*window_s));ratios={9:[],10:[]}
+    for key in keys[bisect.bisect_left(keys,frame-span):bisect.bisect_right(keys,frame+span)]:
+        for person in players[key]:
+            if person['id']!=pid:continue
+            kpts=person.get('kpts',[])
+            for face in person.get('paddles',[]):
+                if face.get('state')!='det' or face.get('owner_id')!=pid or face.get('source')=='generic_racket' or not face.get('bbox'):continue
+                a,b,c,d=face['bbox'];centre=np.array([(a+c)/2,(b+d)/2]);scale=max(c-a,d-b,1.)
+                for w in (9,10):
+                    if len(kpts)>w and kpts[w][2]>=.3:ratios[w].append(np.linalg.norm(centre-kpts[w][:2])/scale)
+    if min(len(ratios[9]),len(ratios[10]))<2:return None
+    m9,m10=float(np.median(ratios[9])),float(np.median(ratios[10]))
+    if min(m9,m10)>.8*max(m9,m10):return None
+    return 9 if m9<m10 else 10
 
 
-def detect_exact_turn_bounces(ball, hits, fps, win=3, min_angle=32, min_speed=3.0):
-    """Chỉ dùng điểm bóng thật (state=='det') để lấy giao điểm 2 tia ngay đỉnh chạm đất."""
-    measured = [b for b in ball if b.get("state") == "det"]
-    hit_frames = [h["frame_exact"] for h in hits]
-    hit_sep = max(4, round(fps * 0.15))
-    cands = []
+def _paddle_elsewhere(point,players,keys,pid,frame,fps):
+    """True when this player's paddle is clearly visible around the contact time
+    but far from the ball: the hand near the ball is then the free hand."""
+    from .paddles import face_distance
+    tolerance=max(2,round(fps*.1));far=False
+    for key in keys[bisect.bisect_left(keys,frame-tolerance):bisect.bisect_right(keys,frame+tolerance)]:
+        for person in players[key]:
+            if person['id']!=pid:continue
+            for face in person.get('paddles',[]):
+                if face.get('state')!='det' or face.get('owner_id')!=pid or face.get('source')=='generic_racket' or not face.get('bbox'):continue
+                a,b,c,d=face['bbox'];distance=face_distance(point,face)
+                if distance<=max(14.,.6*max(c-a,d-b)):return False
+                if distance>max(35.,2.*max(c-a,d-b)):far=True
+    return far
 
-    for seg in _segments(measured):
-        if len(seg) < 2 * win + 1:
-            continue
-        pts = [measured[idx] for idx in seg]
-        clock, origin = _time_axis(pts, fps)
-        f_arr = np.array([p["f"] for p in pts], float)
-        xy = np.array([[p["x"], p["y"]] for p in pts], float)
 
-        for i in range(win, len(pts) - win):
-            if any(abs(f_arr[i] - hf) <= hit_sep for hf in hit_frames):
-                continue
+def _person_in_reach(point,players,keys,frame,fps):
+    """Any person whose body or hand could have touched the ball at this point."""
+    for key in keys[bisect.bisect_left(keys,frame-2):bisect.bisect_right(keys,frame+2)]:
+        for person in players[key]:
+            if not person.get('bbox'):continue
+            a,b,c,d=person['bbox'];w,h=max(c-a,1.),max(d-b,1.)
+            if a-.25*w<=point[0]<=c+.25*w and b-.15*h<=point[1]<=d+.10*h:return True
+            for index in (9,10):
+                kpts=person.get('kpts',[])
+                if len(kpts)>index and kpts[index][2]>=.3 and np.hypot(point[0]-kpts[index][0],point[1]-kpts[index][1])<=max(30.,.25*max(w,h)):
+                    return True
+    return False
 
-            t0 = clock[i]
-            t_in = clock[i - win : i + 1] - t0
-            t_out = clock[i : i + win + 1] - t0
-            if t_in[-1] - t_in[0] <= 0 or t_out[-1] - t_out[0] <= 0:
-                continue
 
-            p_in, v_in = _fit_ray(t_in, xy[i - win : i + 1])
-            p_out, v_out = _fit_ray(t_out, xy[i : i + win + 1])
-            s_in, s_out = float(np.linalg.norm(v_in)), float(np.linalg.norm(v_out))
-            if s_in < min_speed or s_out < 1.0:
-                continue
+def detect_side_isolated_floor_turns(ball,players,fps,win=3,min_vy=1.5):
+    """Side view: image-y speed collapses while nobody is within reach.
 
-            ang = float(_angle_deg(v_in, v_out))
-            if ang < min_angle:
-                continue
-
-            # Tìm thời điểm s1, s2 gần giao điểm nhất giữa 2 tia: p_in + s1*v_in ≈ p_out + s2*v_out
-            M = np.column_stack([v_in, -v_out])
-            det = float(np.linalg.det(M))
-            if abs(det) > 1e-3:
-                s1, s2 = np.linalg.solve(M, p_out - p_in)
-                # Giới hạn giao điểm trong lân cận [-1.5, +1.5] frame quanh điểm i
-                if -1.5 <= s1 <= 1.5 and -1.5 <= s2 <= 1.5:
-                    pt_exact = 0.5 * ((p_in + s1 * v_in) + (p_out + s2 * v_out))
-                    dt_exact = 0.5 * (s1 + s2)
-                else:
-                    pt_exact, dt_exact = xy[i], 0.0
-            else:
-                pt_exact, dt_exact = xy[i], 0.0
-
-            f_exact = float(f_arr[i] + dt_exact)
-            t_exact = float(origin + (t0 + dt_exact) / fps)
-
-            cands.append({
-                "type": "bounce",
-                "source": "exact_turn",
-                "frame": int(round(f_exact)),
-                "frame_exact": f_exact,
-                "t": t_exact,
-                "image_xy": [float(pt_exact[0]), float(pt_exact[1])],
-                "confidence": "medium",
-                "features": {
-                    "turn_deg": round(ang, 2),
-                    "speed_in": round(s_in, 3),
-                    "speed_out": round(s_out, 3),
-                    "speed_ratio": round(s_out / max(s_in, 1e-6), 3),
-                    "vy_in": round(float(v_in[1]), 3),
-                    "vy_out": round(float(v_out[1]), 3),
-                },
-                "_score": float(ang / 180.0),
-            })
-    return _nms(cands, key=lambda c: c["_score"], min_sep=2 * win)
+    The lateral component may change a lot (spin, angled bounce, perspective), so the
+    strict lateral limit of detect_side_ground_impulses does not apply. Without a
+    person in reach the turn cannot be a paddle strike.
+    """
+    keys=sorted(players);candidates=[]
+    for segment in _segments(ball):
+        points=[ball[k] for k in segment]
+        if len(points)<2*win+1:continue
+        clock,origin=_time_axis(points,fps)
+        xy=np.array([[p['x'],p['y']] for p in points])
+        for i in range(win,len(points)-win):
+            if sum(p['state']=='det' for p in points[i-win:i+win+1])<.6*(2*win+1):continue
+            left,right=clock[i]-clock[i-win],clock[i+win]-clock[i]
+            if min(left,right)<=0:continue
+            vin=(xy[i]-xy[i-win])/left;vout=(xy[i+win]-xy[i])/right
+            speed=np.linalg.norm(vin);drop=vin[1]-vout[1]
+            if vin[1]<min_vy or speed<3. or vout[1]>vin[1]*.5 or drop<max(2.,speed*.3):continue
+            if keys and _person_in_reach(xy[i],players,keys,points[i]['f'],fps):continue
+            candidates.append(dict(type='bounce',source='side_isolated_floor',frame=points[i]['f'],
+                                   frame_exact=float(points[i]['f']),t=origin+clock[i]/fps,
+                                   image_xy=xy[i].tolist(),confidence='low',
+                                   features=dict(vy_in=float(vin[1]),vy_out=float(vout[1])),_score=float(drop/max(speed,1.))))
+    return _nms(candidates,key=lambda e:e['_score'],min_sep=2*win)
 
 
 # ------------------------------------------------------------------ vợt chạm bóng
@@ -339,17 +324,21 @@ def _trajectory_owner(candidate, measured, measured_keys, players, keys, fps, vi
         if not _owner_continuity(person['id'],candidate,players,keys,fps):continue
         a,b,c,d=person['bbox'];size=max(c-a,d-b,1.)
         kpts=person.get('kpts',[])
-        distances=[np.linalg.norm(np.asarray(kpts[w][:2])-point) for w in (9,10)
+        # The paddle is visibly somewhere else: the hand near the ball is the free hand.
+        if _paddle_elsewhere(point,players,keys,person['id'],frame,fps):continue
+        grip=_paddle_hand(players,keys,person['id'],frame,fps)
+        distances=[np.linalg.norm(np.asarray(kpts[w][:2])-point) for w in ((grip,) if grip else (9,10))
                    if len(kpts)>w and kpts[w][2]>=.5]
         distance=min(distances,default=float('inf'))
-        radius=max(8.,size*.28)
+        radius=max(8.,min(32.,size*.15))
         hand_close=distance<=radius
         # Projection of an airborne ball near the feet is ambiguous in side.
         if view=='side' and point[1]>=d-.18*(d-b):continue
         vin,vout=velocities
-        ground_pattern=(vin[1]>1.5 and vout[1]<-.45 and vin[0]*vout[0]>=0 and
-                        abs(vout[0]-vin[0])<max(2.,abs(vin[0])*.5))
-        if view=='side' and ground_pattern and not hand_close:continue
+        ground_pattern=(vin[1]>1.2 and vout[1]<vin[1]*.4 and vout[1]<-.25 and
+                        vin[0]*vout[0]>=0 and
+                        abs(vout[0]-vin[0])<max(2.5,np.linalg.norm(vin)*.45))
+        if view=='side' and ground_pattern:continue
         # Without a visible hand, the turn must overlap the body itself. An
         # expanded full-height box easily assigns a distant ground bounce to
         # the larger foreground player in a perspective view.
@@ -589,7 +578,9 @@ def paddle_hits(ball, players, fps, min_angle=30, accel_ratio=1.6, min_speed=3.,
                                    for p in players[key]):seeds.append(key)
                         if len(seeds)<2 and not infer_unseen:continue
                         if len(seeds)<2 and view=='side' and point[1]>=d-.18*(d-b):continue
-                        for wrist in (9,10):
+                        if _paddle_elsewhere(point,players,keys,pid,frame,fps):continue
+                        grip=_paddle_hand(players,keys,pid,frame,fps)
+                        for wrist in ((grip,) if grip else (9,10)):
                             kpts=person.get('kpts',[])
                             if len(kpts)<=wrist or kpts[wrist][2]<.7:continue
                             hand=np.asarray(kpts[wrist][:2]);distance=float(np.linalg.norm(hand-point))
@@ -674,35 +665,25 @@ def detect_foot_faults(hits, bounces, players, fps, foot_margin=0.10, rally_gap_
 # ------------------------------------------------------------------ tổng hợp 1 camera
 def compute_events(ball, players, H: CourtHomography | None, fps, view, cfg) -> list[dict]:
     e, c = cfg["analyze"]["events"], cfg["analyze"]["court"]
-    hits = paddle_hits(
-        ball, players, fps, e['hit_min_angle'], e['hit_accel_ratio'],
-        e['hit_min_speed'], infer_unseen=e.get('infer_unseen_hits', True), view=view,
-        max_occlusion_s=e.get('hit_max_occlusion_s', 0.45)
-    ) if players else []
-
-    min_turn = e.get("bounce_min_turn_angle", 32)
-    turns = detect_exact_turn_bounces(ball, hits, fps, e["bounce_win"], min_angle=min_turn, min_speed=e["hit_min_speed"])
-
     if view == "side":
         bounces = detect_bounces_vertical(ball, fps, e["bounce_win"], e["bounce_min_vy"], tuple(e["bounce_ratio"]))
-        forward = detect_side_ground_impulses(ball, fps, e['bounce_win'], e['bounce_min_vy'])
-        bounces = _nms(bounces + forward + turns, key=lambda item: item['_score'], min_sep=2 * e['bounce_win'])
+        # In a baseline perspective the ball can keep moving down the image
+        # after a bounce while its vertical speed drops sharply. It need not
+        # reverse its image-y direction. Ground verification still fits both
+        # measured legs and rejects racket turns and smooth airborne arcs.
+        forward=detect_side_ground_impulses(ball,fps,e['bounce_win'],e['bounce_min_vy'])
+        isolated=detect_side_isolated_floor_turns(ball,players or {},fps,e['bounce_win'],e['bounce_min_vy'])
+        bounces=_nms(bounces+forward+isolated,key=lambda c:c['_score'],min_sep=2*e['bounce_win'])
     else:
         bounces = detect_bounces_speed_drop(ball, fps, e["bounce_win"], tuple(e["speed_drop_ratio"]), e["speed_drop_max_angle"])
-        bounces = _nms(bounces + turns, key=lambda item: item['_score'], min_sep=2 * e['bounce_win'])
-
+    hits = paddle_hits(ball, players, fps, e['hit_min_angle'], e['hit_accel_ratio'],
+                       e['hit_min_speed'], infer_unseen=e.get('infer_unseen_hits',True),view=view,
+                       max_occlusion_s=e.get('hit_max_occlusion_s',.45)) if players else []
+    # A half-volley can follow a real bounce within a few frames. Preserve the
+    # candidate for visual ground verification instead of erasing it by time.
+    for b in bounces:b['near_hit']=any(abs(b['frame_exact']-h['frame_exact'])<=3 for h in hits)
     for b in bounces:
-        b['near_hit'] = any(abs(b['frame_exact'] - h['frame_exact']) <= 3 for h in hits)
         b.pop("_score", None)
-
-    # Bộ lọc ML nhỏ (nếu chưa có models/bounce_clf.pkl thì tự động bỏ qua)
-    bounces = filter_bounces_with_ml(
-        bounces, ball, players, hits, fps,
-        model_path=e.get("bounce_model", "models/bounce_clf.pkl"),
-        threshold=e.get("bounce_model_threshold", 0.50),
-    )
-
-    for b in bounces:
         if H is not None:
             fit_error = H.meta.get('rms_cm')
             try:
@@ -711,19 +692,17 @@ def compute_events(ball, players, H: CourtHomography | None, fps, view, cfg) -> 
                 fit_ok = False
             if fit_ok:
                 b.update(line_call(H.image_to_court([b["image_xy"]])[0], c["contact_radius_m"], c["close_band_m"]))
-        else:
-            b.update(needs_review=True, line_call_reason='calibration_fit_error')
-
+            else:
+                b.update(needs_review=True, line_call_reason='calibration_fit_error')
     faults = detect_foot_faults(hits, bounces, players, fps, c["foot_margin_m"], c["rally_gap_s"]) if players else []
-    for fault in faults:
-        fault.update(needs_review=True, confidence='candidate')
-
+    for fault in faults:fault.update(needs_review=True,confidence='candidate')
     events = sorted(bounces + hits + faults, key=lambda x: x["frame_exact"])
     for ev in events:
         ev["frame_exact"] = round(ev["frame_exact"], 2)
         ev["t"] = round(ev["t"], 3)
         ev["image_xy"] = [round(v, 1) for v in ev["image_xy"]] if "image_xy" in ev else None
     return events
+
 
 # ------------------------------------------------------------------ ghép 2 camera
 def ball_position_at(ball, frame_exact, max_gap=3):

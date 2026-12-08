@@ -5,6 +5,7 @@ import numpy as np
 from .court import CourtHomography,COURT_W,COURT_L,NET_Y,line_call
 from .court_detection import detect_court_from_lines,detect_top_court
 from .rally_rules import landing_rule
+from .ground_contact import ball_hidden_by_person
 
 
 _UNSET=object()
@@ -174,8 +175,7 @@ def apply_near_half_calls(events,players,projections,fps,cfg,automatic=False):
         if item.get('ground_evidence')!='user_confirmed' and pk is not None and abs(pk-f)<=2:
             bx,by=item['image_xy']
             for p in players[pk]:
-                a,b,c,d=p['bbox'];height=max(1,d-b);width=max(1,c-a)
-                if a-width*.3<=bx<=c+width*.3 and b-height*.2<=by<d-height*.3:
+                if ball_hidden_by_person((bx,by),p['bbox'],p.get('kpts')):
                     reason='possible_airborne_or_player_contact';break
         # Only a verified ground contact footprint can extend beyond a point.
         # The apparent radius of an airborne ball cannot make a line call IN.
