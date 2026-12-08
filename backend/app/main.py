@@ -730,6 +730,8 @@ def _run_video_bounce(job_id, video_path, court_only):
                 h = CourtHomography(g['H'])
                 lines = [h.court_to_image([a,b]).tolist() for a,b in court_segments()
                          if not (a[1] == b[1] == NET_Y)]
+                if not all(math.isfinite(v) for line in lines for pt in line for v in pt):
+                    lines = None
             timeline.append(dict(frame=frame, t=result['frame_times'][frame],
                                  lines=lines, corners=g['corners'] if g else None,
                                  scene=g['scene'] if g else None,
@@ -812,7 +814,8 @@ async def discard_bounce_video(job_id: str):
         if job is not None and job.get('_bounce_only'):
             job['_discard'] = True
             _cancel_job_locked(job)
-            if job['state'] in ('cancelled','completed','failed'):
+            future = job.get('_future')
+            if job['state'] in ('completed','failed') or (job['state']=='cancelled' and (future is None or future.cancelled() or future.done())):
                 job['_video_path'].unlink(missing_ok=True)
                 _jobs.pop(job_id,None)
     return {'id':job_id,'discarded':True}
