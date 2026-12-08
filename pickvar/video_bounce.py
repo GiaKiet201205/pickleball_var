@@ -10,7 +10,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .court import COURT_W, COURT_L, NVZ_Y0, NVZ_Y1, CourtHomography, court_segments
+from .court import COURT_W, COURT_L, CourtHomography, court_segments
 from .court_detection import detect_court_from_lines, detect_top_court
 from .ground_contact import ball_shadow, shadow_contact_evidence
 from .tracker import BallTracker
@@ -123,9 +123,9 @@ def _aligned(previous, current):
     return current
 
 
-def geometry_at(snapshots, frame, fps):
+def geometry_at(snapshots, frame, fps, keys=None):
     """Only use fresh, bracketed geometry; never interpolate over a failed detection."""
-    keys = sorted(snapshots)
+    keys = sorted(snapshots) if keys is None else keys
     i = bisect.bisect_right(keys, frame) - 1
     if i < 0:
         return None
@@ -167,7 +167,8 @@ def fit_bounce_candidates(points, fps, overhead=False):
         if np.any(np.diff(frames) <= 0) or np.max(np.diff(frames)) > max(2, round(.05*fps)):
             continue
         times = np.asarray([p.get("t", p["f"]/fps) for p in s], float)
-        if np.any(np.diff(times) <= 0) or times[-1]-times[0] > max(.30, 5/fps):
+        if (np.any(np.diff(times) <= 0) or max(np.diff(times)) > max(2/fps, .05) + 1e-6
+                or times[-1]-times[0] > max(.30, 5/fps) + 1e-6):
             continue
         t = (times-times[2])*fps
         xy = np.asarray([[p["x"], p["y"]] for p in s], float)
@@ -221,6 +222,8 @@ def collect_contacts(points, shadows, snapshots, fps):
         for overhead in (False, True):
             for e in fit_bounce_candidates(group, fps, overhead):
                 g = geometry_at(snapshots, e["frame_exact"], fps)
+                if g is not None and g["scene"] != scene:
+                    g = None
                 if g is None and overhead:
                     continue
                 if g is not None and (g["view"] == "overhead") != overhead:
@@ -250,6 +253,8 @@ def collect_contacts(points, shadows, snapshots, fps):
         if any(e["scene"] == old["scene"] and abs(e["t"]-old["t"]) < .12 for old in selected):
             continue
         g = geometry_at(snapshots, e["frame_exact"], fps)
+        if g is not None and g["scene"] != e["scene"]:
+            g = None
         x, y = e["ball_center_px"]
         radius = e["radius_px"]
         e.update(contact_px=None, court_xy_estimate_m=None, needs_review=True,
@@ -274,13 +279,13 @@ def collect_contacts(points, shadows, snapshots, fps):
     return sorted(selected, key=lambda e: e["t"])
 
 
-def analyze_video(video, model, output, device=None, max_frames=0, allow_generic=False):
+def analyze_video(video, model, output, device=None, max_frames=0, allow_generic=False, court_only=False):
     from .detectors import BallDetector
     from .config import load_config, resolve
 
     cfg = load_config()["analyze"]
     model = Path(model) if model else resolve(cfg["ball_model"])
-    if not model.is_file() and not allow_generic:
+    if not court_only and not model.is_file() and not allow_generic:
         raise FileNotFoundError(f"Ball weights not found: {model}. Supply --model or explicitly use --allow-generic.")
 
     class MeasuredDetector(BallDetector):
@@ -311,7 +316,7 @@ def analyze_video(video, model, output, device=None, max_frames=0, allow_generic
         fps = float(cap.get(cv2.CAP_PROP_FPS))
         if not math.isfinite(fps) or fps <= 0:
             raise ValueError("Invalid video FPS")
-        detector = MeasuredDetector(model, cfg["ball_imgsz"], cfg["ball_conf"], device)
+        detector = None if court_only else MeasuredDetector(model, cfg["ball_imgsz"], cfg["ball_conf"], device)
         tracker = BallTracker(**cfg["tracker"])
         interval = max(1, round(.5*fps))
         while not max_frames or f < max_frames:
@@ -335,6 +340,11 @@ def analyze_video(video, model, output, device=None, max_frames=0, allow_generic
                 found = detect_geometry(frame)
                 if found is not None:
                     found = _aligned(current, found)
+                    if current is None and snapshots:
+                        scene += 1
+                        tracker = BallTracker(**cfg["tracker"])
+                        previous = None
+                        last = -1
                     if current is not None:
                         a,b = np.asarray(current["corners"]),np.asarray(found["corners"])
                         if np.linalg.norm(a-b, axis=1).max() > max(3., .015*np.linalg.norm(np.ptp(a,axis=0))):
@@ -350,7 +360,7 @@ def analyze_video(video, model, output, device=None, max_frames=0, allow_generic
                     last = -1
                 current = found
                 snapshots[f] = current
-            if previous is None or not np.array_equal(frame, previous):
+            if detector is not None and (previous is None or not np.array_equal(frame, previous)):
                 if last >= 0 and f-last > max(2, round(.05*fps)):
                     # Do not connect tracks across a frozen segment.
                     scene += 1
@@ -378,7 +388,7 @@ def analyze_video(video, model, output, device=None, max_frames=0, allow_generic
             found["scene"] = scene
         snapshots[f-1] = found
     events = collect_contacts(points, shadows, snapshots, fps)
-    result = dict(video=str(video), fps=fps, frames=f, model=detector.note,
+    result = dict(video=str(video), fps=fps, frames=f, model=detector.note if detector is not None else "court_only",
                   court_status="detected" if any(snapshots.values()) else "not_detected",
                   court_projections=snapshots, ball=points, contacts=events,
                   note="All contact points and court coordinates are unvalidated estimates; no IN/OUT.")
@@ -396,6 +406,7 @@ def render_video(video, output, result):
         for e in result["contacts"]:
             contacts.setdefault(e["frame"], []).append(e)
         fps = result["fps"]
+        keys = sorted(result["court_projections"])
         for f in range(result["frames"]):
             ok, image = cap.read()
             if not ok:
@@ -405,7 +416,7 @@ def render_video(video, output, result):
                                          (image.shape[1],image.shape[0]))
                 if not writer.isOpened():
                     raise IOError("Cannot create annotated MP4")
-            g = geometry_at(result["court_projections"], f, fps)
+            g = geometry_at(result["court_projections"], f, fps, keys)
             if g is not None:
                 h = CourtHomography(g["H"])
                 # Clip segments before integer conversion for partial courts.
@@ -444,10 +455,11 @@ def main():
     parser.add_argument("--model", help="Path to trained ball YOLO weights")
     parser.add_argument("--output", default="outputs/video_bounce")
     parser.add_argument("--device")
+    parser.add_argument("--court-only", action="store_true", help="Detect court without loading ball weights")
     parser.add_argument("--max-frames", type=int, default=0)
     parser.add_argument("--allow-generic", action="store_true", help="Explicit low-accuracy COCO fallback")
     args = parser.parse_args()
-    result = analyze_video(args.video,args.model,args.output,args.device,args.max_frames,args.allow_generic)
+    result = analyze_video(args.video,args.model,args.output,args.device,args.max_frames,args.allow_generic,args.court_only)
     print(f"Court: {result['court_status']} | candidates: {len(result['contacts'])} | {args.output}")
 
 
