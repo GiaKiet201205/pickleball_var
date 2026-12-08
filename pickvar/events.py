@@ -693,7 +693,7 @@ def compute_events(ball, players, H: CourtHomography | None, fps, view, cfg) -> 
         if H is not None:
             fit_error = H.meta.get('rms_cm')
             try:
-                fit_ok = fit_error is None or (math.isfinite(float(fit_error)) and 0 <= float(fit_error) <= c.get('max_calibration_rms_cm', 4.))
+                fit_ok = fit_error is not None and (math.isfinite(float(fit_error)) and 0 <= float(fit_error) <= c.get('max_calibration_rms_cm', 4.))
             except (ValueError, TypeError):
                 fit_ok = False
             if fit_ok:
@@ -767,6 +767,9 @@ def fuse_cams(side: dict, top: dict, H_side, H_top, offset_s: float, cfg) -> lis
                         "top": {k: tb[k] for k in ("court_xy", "verdict", "signed_dist_m", "close_call", "image_xy") if k in tb},
                         "final": {k: tb[k] for k in ("court_xy", "verdict", "signed_dist_m", "close_call") if k in tb},
                         "confidence": "low", "needs_review": True})
+    if c.get("strict_var", False):
+        from .adjudication import strict_candidate
+        out = [strict_candidate(item) for item in out]
     return sorted(out, key=lambda x: x["t"])
 
 
