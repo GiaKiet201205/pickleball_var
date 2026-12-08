@@ -13,7 +13,7 @@ def curved_side_landings(ball,events,players,fps,motion_samples=None):
     line, or wait for a third outgoing point that may follow the next stroke.
     """
     from .events import _time_axis
-    points=[p for p in ball if p.get('state')=='det'];hits=[e for e in events if e['type']=='hit']
+    points=[p for p in ball if p.get('state')=='det'];hits=[e for e in events if e['type']=='hit' and e.get('source')!='trajectory_inference']    
     keys=sorted(players);result=[]
     for i in range(3,len(points)-2):
         samples=points[i-3:i+3]
@@ -65,7 +65,7 @@ def fitted_side_landings(ball,events,players,fps,motion_samples=None):
     """
     from .events import _time_axis
     points=[p for p in ball if p.get('state')=='det']
-    hits=[e for e in events if e['type']=='hit'];keys=sorted(players);result=[]
+    hits=[e for e in events if e['type']=='hit' and e.get('source')!='trajectory_inference'];keys=sorted(players);result=[]
     for count in (3,2):
         for i in range(count-1,len(points)-count):
             samples=points[i-count+1:i+count+1]
@@ -108,7 +108,7 @@ def estimate_floor_contacts(events, ball, fps, view, players=None):
     measured=[p for p in ball if p.get('state')=='det']
     frames=[p['f'] for p in measured]
     people={int(k):v for k,v in (players or {}).items()};pkeys=sorted(people)
-    hits=[e for e in events if e['type']=='hit']
+    hits=[e for e in events if e['type']=='hit' and e.get('source')!='trajectory_inference']
     result=[]
     for event in events:
         e=dict(event);result.append(e)
@@ -333,4 +333,15 @@ def consolidate_floor_contacts(events,ball,fps):
         new_rank=(e.get('ground_contact')=='confirmed',e.get('floor_strength',0))
         if new_rank>old_rank:
             result[result.index(duplicate)]=e;landings[landings.index(duplicate)]=e
-    return sorted(result,key=lambda e:e['frame_exact'])
+    max_dt=max(3.,fps*.12)
+    cleaned=[]
+    for e in result:
+        if e.get('type')=='hit' and e.get('source')=='trajectory_inference' and e.get('image_xy') is not None:
+            ex,ey=e['image_xy']
+            if any(abs(b.get('ground_frame',b['frame_exact'])-e['frame_exact'])<=max_dt and
+                   b.get('image_xy') is not None and
+                   np.hypot(b['image_xy'][0]-ex,b['image_xy'][1]-ey)<=35.
+                   for b in landings):
+                continue
+        cleaned.append(e)
+    return sorted(cleaned,key=lambda e:e['frame_exact'])

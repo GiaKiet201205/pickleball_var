@@ -335,9 +335,11 @@ def _trajectory_owner(candidate, measured, measured_keys, players, keys, fps, vi
         # Projection of an airborne ball near the feet is ambiguous in side.
         if view=='side' and point[1]>=d-.18*(d-b):continue
         vin,vout=velocities
-        ground_pattern=(vin[1]>1.2 and vout[1]<vin[1]*.4 and vout[1]<-.25 and
-                        vin[0]*vout[0]>=0 and
-                        abs(vout[0]-vin[0])<max(2.5,np.linalg.norm(vin)*.45))
+        speed_in=float(np.linalg.norm(vin))
+        ground_pattern=(vin[1]>1.2 and vout[1]<vin[1]*.45 and
+                        (vin[1]-vout[1])>max(2.,speed_in*.25) and
+                        (vout[1]<-.25 or not hand_close) and
+                        abs(vout[0]-vin[0])<max(3.,speed_in*.55))
         if view=='side' and ground_pattern:continue
         # Without a visible hand, the turn must overlap the body itself. An
         # expanded full-height box easily assigns a distant ground bounce to
@@ -577,7 +579,11 @@ def paddle_hits(ball, players, fps, min_angle=30, accel_ratio=1.6, min_speed=3.,
                                    and face.get('source')!='generic_racket' for face in p.get('paddles',[]))
                                    for p in players[key]):seeds.append(key)
                         if len(seeds)<2 and not infer_unseen:continue
-                        if len(seeds)<2 and view=='side' and point[1]>=d-.18*(d-b):continue
+                        if len(seeds)<2 and view=='side':
+                            if point[1]>=d-.18*(d-b):continue
+                            vels=candidate.get('flight_velocities')
+                            if vels is not None and vels[0][1]>1.2 and vels[1][1]<vels[0][1]*.45 and vels[1][1]<-.25:
+                                continue
                         if _paddle_elsewhere(point,players,keys,pid,frame,fps):continue
                         grip=_paddle_hand(players,keys,pid,frame,fps)
                         for wrist in ((grip,) if grip else (9,10)):

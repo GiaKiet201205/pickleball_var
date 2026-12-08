@@ -64,9 +64,11 @@ def ball_shadow(frame,point):
     index=min(balls,key=lambda i:np.linalg.norm(centres[i]-[x-left,y-top]))
     centre=centres[index];area=stats[index,4];radius=max(1.5,min(12.,np.sqrt(area/np.pi)))
     gray=cv2.cvtColor(patch,cv2.COLOR_BGR2GRAY)
-    background=float(np.median(gray))
+    cx,cy=int(round(centre[0])),int(round(centre[1]))
+    local=gray[max(0,cy-20):cy+21,max(0,cx-20):cx+21]
+    background=float(np.median(local if local.size else gray))
     if background<30:return None
-    dark=(gray<background*.6).astype(np.uint8)
+    dark=(gray<background*.80).astype(np.uint8)
     n,_,stats,centres=cv2.connectedComponentsWithStats(dark)
     shadows=[i for i in range(1,n) if 2<=stats[i,4]<=max(12,area*4) and
              radius*.6<np.linalg.norm(centres[i]-centre)<min(40,radius*12)]
