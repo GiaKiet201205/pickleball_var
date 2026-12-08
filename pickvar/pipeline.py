@@ -310,6 +310,9 @@ def analyze_camera(video, cam, cfg, calib_path=None, ball_model=None, use_pose=T
         events=infer_shot_context(events,players,near.history,fps,ball)
         if view=='side':events=mark_side_net_contacts(events,ball,near.history,fps)
         events=apply_play_faults(apply_near_half_calls(events,players,near.history,fps,cfg,automatic=True),stroke_faults=False,keep_dead_landings=True)
+    if acfg['court'].get('strict_var', False):
+        from .adjudication import strict_candidate
+        events = [strict_candidate(e) if e['type'] == 'bounce' else e for e in events]
     check()
     elapsed = time.perf_counter()-started
     return {
