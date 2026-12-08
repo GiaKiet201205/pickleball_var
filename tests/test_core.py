@@ -76,7 +76,7 @@ def test_tracker_and_bounce():
 
 def test_events_and_fusion():
     H_c2i = np.array([[90, 25, 300], [8, -35, 950], [0.0004, 0.0012, 1.0]])
-    H_side = CourtHomography(np.linalg.inv(H_c2i))
+    H_side = CourtHomography(np.linalg.inv(H_c2i), meta={'rms_cm': 0.0})
     # điểm chạm đất thật ở sân: (3.0, 13.45) => ngoài baseline B 4cm => OUT (chưa tính contact radius 2cm)
     gt = np.array([[3.0, 13.411 + 0.06]])
     px = H_side.court_to_image(gt)[0]
