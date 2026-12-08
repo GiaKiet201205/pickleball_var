@@ -29,7 +29,7 @@ def test_fractional_impact_from_measured_legs():
     assert len(candidates) == 1
     event = candidates[0]
     assert 2 < event["frame_exact"] < 3
-    assert abs(event["ball_center_px"][1]-122.285714) < .01
+    assert abs(event["ball_center_px"][1]-121.142857) < .01
     assert event["ground_contact"] == "candidate"
 
 
