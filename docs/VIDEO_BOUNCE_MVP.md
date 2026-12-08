@@ -2,7 +2,7 @@
 
 This is a separate, offline workflow. It does not use camera configuration,
 saved calibration, player/paddle inference, multi-view fusion, or IN/OUT rules.
-The legacy UI source and training assets are preserved; the default web interface is now the focused workflow.
+The original React layout, styling, playback and replay tools are preserved; the uploaded-video analysis uses the focused pipeline.
 
 ## Default web workflow (no generated video)
 
@@ -15,9 +15,10 @@ In another terminal, start the existing frontend:
     cd frontend
     npm run dev
 
-Open http://localhost:5173, choose a video, click Phân tích video, and
-play the original video after analysis. A canvas draws court lines, measured
-balls and candidate contact points. Clicking a candidate seeks to its time.
+Open http://localhost:5173 and choose a video in the original interface.
+Analysis starts automatically, as before. The existing canvas draws court lines,
+measured balls and candidate contact points after completion. Clicking an event
+in the existing landing panel opens the original slow-motion replay.
 
 The web endpoint receives a raw file body and uses only one temporary input
 file (in the system temporary directory). It is removed on completion, handled
@@ -25,8 +26,10 @@ failure or cancellation. No output MP4 or JSON is written; results stay in RAM
 and are discarded when closing or replacing the video. An abrupt kill may leave
 a temporary file. If the temporary filesystem is full, the upload fails.
 The UI does not download weights. Use an existing ball_best.pt or
-ball_side_primary.pt in models/, or select Chỉ nhận diện sân without weights.
-The old match-analysis UI is not the default; its source remains in App.jsx.
+ball_side_primary.pt in models/. Court-only analysis without weights remains
+available via the optional CLI. Player, paddle, scoring, heatmap and IN/OUT
+analysis are not performed in the new uploaded-video path; their existing
+panels are retained. The legacy live camera and API implementation remain.
 Startup warm-up for legacy models is disabled unless PICKVAR_LEGACY_WARMUP=1.
 
 ## Optional CLI for development
