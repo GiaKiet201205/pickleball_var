@@ -8,6 +8,10 @@ From the repository root in the existing Python environment:
 
     python -m pickvar.video_bounce --video /path/to/input.mp4 --model models/ball_best.pt --output outputs/bounce_demo
 
+To test court recognition without any model weights:
+
+    python -m pickvar.video_bounce --video /path/to/input.mp4 --court-only --output outputs/court_demo
+
 If you have a specialized side ball model, pass its path instead. The
 repository does not distribute model weights. To smoke-test using the generic
 COCO sports-ball detector (may download weights and frequently miss pickleballs):
