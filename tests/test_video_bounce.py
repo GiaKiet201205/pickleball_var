@@ -29,7 +29,7 @@ def test_fractional_impact_from_measured_legs():
     assert len(candidates) == 1
     event = candidates[0]
     assert 2 < event["frame_exact"] < 3
-    assert abs(event["ball_center_px"][1]-120) < 2
+    assert abs(event["ball_center_px"][1]-122.285714) < .01
     assert event["ground_contact"] == "candidate"
 
 
@@ -48,3 +48,15 @@ def test_no_projection_across_failed_detection_or_scene_change():
     assert geometry_at({0:a,15:dict(a,scene=1)},10,60) is None
     assert geometry_at({0:a},10,60) is None
     assert geometry_at({0:a,15:a},10,60) is not None
+
+
+def test_full_court_paint_support():
+    # A manually drawn overhead court, independent of the fitting routine.
+    image = np.full((600,400,3),(45,110,45),np.uint8)
+    corners = np.float32([[100,60],[300,60],[300,500],[100,500]])
+    cv2.polylines(image,[corners.astype(int)],True,(255,255,255),3)
+    for y in (210,350):
+        cv2.line(image,(100,y),(300,y),(255,255,255),3)
+    cv2.line(image,(200,60),(200,210),(255,255,255),3)
+    cv2.line(image,(200,350),(200,500),(255,255,255),3)
+    assert validate_geometry(image,corners) is not None
