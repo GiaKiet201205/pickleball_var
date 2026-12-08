@@ -19,6 +19,7 @@ def main():
     cfg = load_config(); ensure_dirs(cfg)
     ap = argparse.ArgumentParser()
     ap.add_argument("--side"); ap.add_argument("--top")
+    ap.add_argument("--strict-var", action="store_true", help="Withhold uncertified legacy 2D decisions")
     ap.add_argument("--offset", type=float, default=0.0)
     ap.add_argument("--name", default="match")
     ap.add_argument("--ball-model", default=None)
@@ -30,6 +31,8 @@ def main():
     ap.add_argument('--reuse-calibration', action='store_true', help='Chỉ dùng khi video cùng camera/sân đã hiệu chuẩn')
     a = ap.parse_args()
     cfg['analyze']['reuse_calibration'] = a.reuse_calibration
+    if a.strict_var:
+        cfg['analyze']['court']['strict_var'] = True
     if not (a.side or a.top):
         raise SystemExit("Cần ít nhất --side hoặc --top")
 
@@ -46,7 +49,7 @@ def main():
         r = analyze_camera(vp, cam, cfg, ball_model=a.ball_model, use_pose=not a.no_pose, max_frames=a.max_frames, device=a.device or None, progress=prog)
         bar.close()
         result["cams"][cam] = r
-        cal = path_of(cfg, "calibration") / f"{cam}.json"
+        cal = Path(r['meta']['calibration_source']) if r['meta'].get('calibration_source') else path_of(cfg, "calibration") / f"{cam}.json"
         Hs[cam] = CourtHomography.load(cal) if r['meta']['calibrated'] and cal.exists() else None
         nb = sum(e["type"] == "bounce" for e in r["events"])
         print(f"    bóng: {len(r['ball'])} frame | bounce: {nb} | hit: {sum(e['type']=='hit' for e in r['events'])} | nghi lỗi kitchen: {sum(e['type']=='foot_fault_candidate' for e in r['events'])}")
@@ -56,6 +59,8 @@ def main():
         only = next(iter(result["cams"].values()))
         result["fused"] = [{"t": e["t"], "source": only["meta"]["cam"], "final": {k: e[k] for k in ("court_xy", "verdict", "signed_dist_m", "close_call") if k in e},
                             "confidence": e["confidence"]} for e in only["events"] if e["type"] == "bounce" and "verdict" in e]
+    if cfg["analyze"]["court"].get("strict_var", False):
+        result["var_mode"] = "strict_review_only"
     save_json(result, out / "result.json")
     if a.sqlite:
         save_sqlite(result, out / "match.db", a.name)

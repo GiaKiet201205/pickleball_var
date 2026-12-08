@@ -109,6 +109,7 @@ analyze:
     hit_max_occlusion_s: 0.45 # Fit supported flight legs across brief ball loss; require stable owner on both sides.
     hit_radius_scale: 0.45   # bán kính tìm cổ tay quanh bóng = scale * cạnh lớn bbox người
   court:
+    strict_var: false          # true: withhold uncertified 2D line calls (review-only until 3D validation)
     max_calibration_rms_cm: 4.0 # ngưỡng kiểm tra nội bộ: fit mốc sai nhiều thì chưa ra IN/OUT
     contact_radius_m: 0.02   # bán kính vết chạm của bóng trên sân (bóng liếm vạch vẫn tính IN)
     close_band_m: 0.04       # |khoảng cách tới vạch| < ngưỡng này -> đánh dấu "sát vạch" cho trọng tài

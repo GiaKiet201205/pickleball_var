@@ -367,6 +367,9 @@ class LiveEventSummary:
             if e['type']=='hit':e['player_label']=labels.get(e['player_id'])
             labelled.append(e)
         events=adjudicate_strokes(labelled,mode,players,fps,detect_faults=False)
+        if cfg['analyze']['court'].get('strict_var', False):
+            from pickvar.adjudication import strict_candidate
+            events=[strict_candidate(e) if e['type']=='bounce' else e for e in events]
         tail_calls=[]
         previous_floors=self.floor_candidates
         self.floor_candidates=[e for e in events if e['type']=='bounce' and e.get('verdict') and e.get('ground_contact') in ('confirmed','estimated')]
@@ -832,6 +835,9 @@ def _refresh_adjudication(job,changed_times=()):
         earlier=[h for h in raw['events'] if h['type']=='hit' and h['frame_exact']<landing['frame_exact']]
         if earlier:max(earlier,key=lambda e:e['frame_exact']).update(shot_kind='serve',serve_confirmed=True,review_serve_context=True)
     raw['events']=apply_play_faults(apply_near_half_calls(raw['events'],raw['players'],raw.get('court_projections',{}),fps,load_config(),automatic=True),stroke_faults=False,keep_dead_landings=True)
+    if load_config()['analyze']['court'].get('strict_var', False):
+        from pickvar.adjudication import strict_candidate
+        raw['events']=[strict_candidate(e) if e['type']=='bounce' else e for e in raw['events']]
     _,events,_=_player_summary(raw,job['mode'],job.get('_labels') or None)
     result=job['result'];result['events']=events
     result['summary']['total_bounces']=sum(e['type']=='bounce' and e.get('ground_contact')=='confirmed' for e in events)
