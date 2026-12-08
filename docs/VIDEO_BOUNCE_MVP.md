@@ -2,44 +2,28 @@
 
 This is a separate, offline workflow. It does not use camera configuration,
 saved calibration, player/paddle inference, multi-view fusion, or IN/OUT rules.
-The original React layout, styling, playback and replay tools are preserved; the uploaded-video analysis uses the focused pipeline.
+The legacy web interface and training assets remain unchanged.
 
-## Default web workflow (no generated video)
+From the repository root in the existing Python environment:
 
-Start the existing backend from the repository root:
+    python -m pickvar.video_bounce --video /path/to/input.mp4 --model models/ball_best.pt --output outputs/bounce_demo
 
-    python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+To test court recognition without any model weights:
 
-In another terminal, start the existing frontend:
+    python -m pickvar.video_bounce --video /path/to/input.mp4 --court-only --output outputs/court_demo
 
-    cd frontend
-    npm run dev
+If you have a specialized side ball model, pass its path instead. The
+repository does not distribute model weights. To smoke-test using the generic
+COCO sports-ball detector (may download weights and frequently miss pickleballs):
 
-Open http://localhost:5173 and choose a video in the original interface.
-Analysis starts automatically, as before. The existing canvas draws court lines,
-measured balls and candidate contact points after completion. Clicking an event
-in the existing landing panel opens the original slow-motion replay.
+    python -m pickvar.video_bounce --video /path/to/input.mp4 --allow-generic --max-frames 300
 
-The web endpoint receives a raw file body and uses only one temporary input
-file (in the system temporary directory). It is removed on completion, handled
-failure or cancellation. No output MP4 or JSON is written; results stay in RAM
-and are discarded when closing or replacing the video. An abrupt kill may leave
-a temporary file. If the temporary filesystem is full, the upload fails.
-The UI does not download weights. Use an existing ball_best.pt or
-ball_side_primary.pt in models/. Court-only analysis without weights remains
-available via the optional CLI. Player, paddle, scoring, heatmap and IN/OUT
-analysis are not performed in the new uploaded-video path; their existing
-panels are retained. The legacy live camera and API implementation remain.
-Startup warm-up for legacy models is disabled unless PICKVAR_LEGACY_WARMUP=1.
-
-## Optional CLI for development
-
-    python -m pickvar.video_bounce --video /path/to/input.mp4 --court-only
-    python -m pickvar.video_bounce --video /path/to/input.mp4 --model models/ball_best.pt
-
-By default the CLI also writes nothing. Add --output outputs/bounce_demo
-only if a JSON file is wanted, and add --save-video only if a new MP4 is
-explicitly wanted. The web workflow never uses these options.
+Outputs:
+* annotated.mp4: yellow estimated court lines, green observed ball, red candidate
+  impact marker; silent constant-FPS review video.
+* result.json: source timestamps, observed ball centers, per-video court
+  projections (null when unavailable), fractional-frame candidate impacts,
+  visual evidence, approximate contact pixels and optional metric court points.
 
 The detector tries both existing court geometries, including rotated images.
 A rectangle alone is insufficient: interior painted lines must be supported.

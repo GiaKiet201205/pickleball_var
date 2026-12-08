@@ -15,12 +15,13 @@ async function readResponse(response) {
 export async function startAnalysis(video, camera, mode, signal, clientId, clientSequence) {
   const health=await getHealth(signal);
   if(health.analysis_queue_protocol!==1)throw new Error('Backend đang chạy bản cũ, chưa hỗ trợ hủy tác vụ khi đổi video. Hãy khởi động lại backend rồi phân tích lại.');
-  if(health.video_bounce_protocol!==1)throw new Error("Hãy khởi động lại backend phiên bản mới.");
-  const params=new URLSearchParams({camera,mode,filename:video.name});
+  const body = new FormData();
+  body.append("video", video);
+  const params=new URLSearchParams({camera,mode});
   if(clientId){params.set('client_id',clientId);params.set('client_sequence',String(clientSequence));}
-  const response = await fetch(`${API_BASE}/api/video-bounce?${params}`, {
+  const response = await fetch(`${API_BASE}/api/analyze?${params}`, {
     method: "POST",
-    body:video,signal,headers:{"Content-Type":"application/octet-stream"},
+    body,signal,
   });
   return readResponse(response);
 }
@@ -49,8 +50,4 @@ export async function cancelAnalysis(jobId) {
 export async function getHealth(signal) {
   const response = await fetch(`${API_BASE}/api/health`,{signal});
   return readResponse(response);
-}
-
-export async function discardAnalysis(jobId) {
-  return readResponse(await fetch(`${API_BASE}/api/video-bounce/${jobId}`,{method:"DELETE",keepalive:true}));
 }

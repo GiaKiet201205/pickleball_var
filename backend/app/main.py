@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import tempfile
-import os
 import time
 import math
 import threading
@@ -13,7 +12,7 @@ from collections import defaultdict, deque, Counter
 from pathlib import Path
 
 import cv2
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Response, UploadFile, WebSocket, WebSocketDisconnect
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import asyncio
@@ -56,10 +55,8 @@ async def run_in_threadpool(func,*args,**kwargs):
 
 @app.on_event('startup')
 async def prepare_live_inference():
-    # The default video-only UI does not need player/paddle warm-up.
-    if os.environ.get('PICKVAR_LEGACY_WARMUP') == '1':
-        from pickvar.model_pool import warm_live_models
-        await run_in_threadpool(warm_live_models,load_config())
+    from pickvar.model_pool import warm_live_models
+    await run_in_threadpool(warm_live_models,load_config())
 
 
 _jobs: dict[str, dict] = {}
@@ -687,7 +684,7 @@ def _run_analysis(
 
 @app.get("/api/health")
 async def health() -> dict:
-    return {"status": "ok", "analysis_queue_protocol": 1, "video_bounce_protocol": 1}
+    return {"status": "ok", "analysis_queue_protocol": 1}
 
 
 async def _dispatch_uploaded_analysis(job_id,video_path,*args):
@@ -704,175 +701,6 @@ async def _dispatch_uploaded_analysis(job_id,video_path,*args):
     except asyncio.CancelledError:
         with _jobs_lock:_cancel_job_locked(_jobs[job_id])
         if future.cancelled():video_path.unlink(missing_ok=True)
-
-
-def _run_video_bounce(job_id, video_path, court_only, original_name, camera, mode):
-    """Keep only numeric observations in RAM; never render or persist results."""
-    try:
-        from pickvar.video_bounce import analyze_video
-        from pickvar.court import court_segments
-        _check_job_cancelled(job_id)
-        _update_job(job_id, state='processing', stage='Đang nhận diện sân và bóng')
-        def progress(frame, total):
-            _update_job(job_id, progress=min(99, int(100*frame/total)) if total else 0,
-                        processed_frames=frame, total_frames=total)
-        result = analyze_video(video_path, output=None, court_only=court_only,
-                               progress=progress, check_cancelled=lambda: _check_job_cancelled(job_id))
-        # Project painted lines once in Python, return only screen-space overlays.
-        snapshots = result['court_projections']
-        frames = sorted(snapshots)
-        timeline = []
-        for frame in frames:
-            _check_job_cancelled(job_id)
-            g = snapshots[frame]
-            lines = None
-            if g is not None:
-                h = CourtHomography(g['H'])
-                lines = [h.court_to_image([a,b]).tolist() for a,b in court_segments()
-                         if not (a[1] == b[1] == NET_Y)]
-                if not all(math.isfinite(v) for line in lines for pt in line for v in pt):
-                    lines = None
-            timeline.append(dict(frame=frame, t=result['frame_times'][frame],
-                                 lines=lines, corners=g['corners'] if g else None,
-                                 scene=g['scene'] if g else None,
-                                 view=g['view'] if g else None,
-                                 coverage=g['coverage'] if g else None))
-        # No temporary path, raw frames, model tensors or video bytes in results.
-        payload = {k:result[k] for k in ('fps','frames','court_status','ball','contacts','model')}
-        payload['court'] = timeline
-        # Adapt the numeric MVP output to the established frontend result contract.
-        from pickvar.video_bounce import geometry_at
-        measured = {p['f']:p for p in result['ball']}
-        annotations = []
-        for frame, t in enumerate(result['frame_times']):
-            if frame % 100 == 0:
-                _check_job_cancelled(job_id)
-            p = measured.get(frame)
-            g = geometry_at(snapshots,frame,result['fps'],frames)
-            lines = None
-            if g:
-                h = CourtHomography(g['H'])
-                lines = [h.court_to_image([a,b]).tolist() for a,b in court_segments()
-                         if not (a[1] == b[1] == NET_Y)]
-                if not all(math.isfinite(v) for line in lines for pt in line for v in pt):
-                    lines = None
-            annotations.append(dict(frame=frame,time=t,fps=result['fps'],
-                                    ball=[p['x'],p['y']] if p else None,
-                                    ball_state='det' if p else None,
-                                    ball_seg=f"{p['scene']}:{p['seg']}" if p else None,
-                                    players=[],court_lines=lines,
-                                    court_scene=g['scene'] if g else None))
-        events = [dict(e,type='bounce',image_xy=e['contact_px'] or e['ball_center_px'],
-                       ground_time=e['t'],needs_review=True,source='video_bounce_mvp')
-                  for e in result['contacts']]
-        detected = [g for g in snapshots.values() if g is not None]
-        effective = ('top' if detected[0]['view']=='overhead' else 'side') if detected else None
-        scope = 'full' if any(g['coverage']=='full' for g in detected) else 'near'
-        payload.update(video_name=original_name,camera=effective,mode=mode,
-                       meta=dict(fps=result['fps'],calibrated=False,video_bounce=True,
-                                 near_court_status=dict(scope=scope,ready=bool(detected),
-                                     message='Đã nhận diện vạch sân từ video; điểm nảy cần xem lại.' if detected else 'Chưa đủ bằng chứng hình học sân.')),
-                       summary=dict(duration_seconds=result['frames']/result['fps'],
-                                    total_hits=0,total_bounces=len(events),unassigned_hits=0,players=[]),
-                       annotations=annotations,events=events,heatmap=[],heatmap_space='unavailable',
-                       rallies=[],match=None)
-        # Delete the input before publishing terminal status.
-        video_path.unlink(missing_ok=True)
-        _update_job(job_id, state='completed', progress=100, stage='Đã phân tích', result=payload)
-    except AnalysisCancelled:
-        _update_job(job_id,state='cancelled',stage='Đã hủy phân tích')
-    except Exception as exc:
-        try:
-            _update_job(job_id,state='failed',stage='Phân tích thất bại',error=str(exc))
-        except AnalysisCancelled:
-            _update_job(job_id,state='cancelled',stage='Đã hủy phân tích')
-    finally:
-        video_path.unlink(missing_ok=True)
-        with _jobs_lock:
-            if _jobs.get(job_id,{}).get('_discard'):
-                _jobs.pop(job_id,None)
-
-
-async def _dispatch_video_bounce(job_id, video_path, court_only, original_name, camera, mode):
-    from pickvar.model_pool import shared_models
-    def run():
-        with shared_models():
-            _run_video_bounce(job_id,video_path,court_only,original_name,camera,mode)
-    with _jobs_lock:
-        if _jobs.get(job_id,{}).get('state') != 'queued':
-            video_path.unlink(missing_ok=True)
-            return
-        future = _live_executor.submit(run)
-        _jobs[job_id]['_future'] = future
-    await asyncio.wrap_future(future)
-
-
-@app.post('/api/video-bounce', status_code=202)
-async def upload_bounce_video(request: Request, background_tasks: BackgroundTasks,
-                              filename: str, court_only: bool = False, camera: str = 'auto', mode: str = 'doubles',
-                              client_id: str | None = None, client_sequence: int = 0):
-    """Raw streaming upload: one temporary input file, no multipart spool copy."""
-    name = Path(filename).name
-    extension = Path(name).suffix.lower()
-    if extension not in VIDEO_EXTS:
-        raise HTTPException(415, 'Định dạng video chưa được hỗ trợ.')
-    if not court_only:
-        from pickvar.config import resolve
-        cfg = load_config()['analyze']
-        if not any(resolve(p).is_file() for p in (cfg['ball_model'], cfg.get('side_ball_model','models/ball_side_primary.pt'))):
-            raise HTTPException(422, 'Thiếu weights nhận diện bóng. Hãy đặt ball_best.pt hoặc ball_side_primary.pt trong models/. Không tự tải model.')
-    if camera not in ('auto','side','top') or mode not in ('singles','doubles'):
-        raise HTTPException(422,'Tham số phân tích không hợp lệ.')
-    if client_id is not None:
-        if not 8<=len(client_id)<=96 or not all(c.isalnum() or c in '-_' for c in client_id) or client_sequence<=0:
-            raise HTTPException(422,'Phiên phân tích không hợp lệ.')
-        with _jobs_lock:
-            latest=_client_sequences.get(client_id,0)
-            if client_sequence>latest:
-                _client_sequences[client_id]=client_sequence
-                for previous in list(_jobs.values()):
-                    if previous.get('client_id')==client_id:
-                        _cancel_job_locked(previous)
-    job_id = uuid.uuid4().hex
-    path = None
-    try:
-        with tempfile.NamedTemporaryFile(prefix='pickvar_bounce_',suffix=extension,delete=False) as target:
-            path = Path(target.name)
-            size = 0
-            async for chunk in request.stream():
-                target.write(chunk)
-                size += len(chunk)
-        if not size:
-            raise HTTPException(422,'Video tải lên đang trống.')
-    except BaseException as exc:
-        if path is not None:
-            path.unlink(missing_ok=True)
-        if isinstance(exc,OSError) and exc.errno == 28:
-            raise HTTPException(507,'Ổ đĩa không đủ chỗ cho bản video tạm.') from exc
-        raise
-    with _jobs_lock:
-        _jobs[job_id] = dict(id=job_id, state='queued', progress=0, stage='Đang chờ xử lý',
-                            video_name=name, _video_path=path, _cancel_event=threading.Event(),
-                            queued_at=time.time(), _bounce_only=True, client_id=client_id, client_sequence=client_sequence,
-                            camera=camera, mode=mode)
-        stale=client_id is not None and client_sequence<_client_sequences.get(client_id,0)
-        if stale:_cancel_job_locked(_jobs[job_id])
-    background_tasks.add_task(_dispatch_video_bounce,job_id,path,court_only,name,camera,mode)
-    return dict(id=job_id,state='cancelled' if stale else 'queued')
-
-
-@app.delete('/api/video-bounce/{job_id}')
-async def discard_bounce_video(job_id: str):
-    with _jobs_lock:
-        job = _jobs.get(job_id)
-        if job is not None and job.get('_bounce_only'):
-            job['_discard'] = True
-            _cancel_job_locked(job)
-            future = job.get('_future')
-            if job['state'] in ('completed','failed') or (job['state']=='cancelled' and (future is None or future.cancelled() or future.done())):
-                job['_video_path'].unlink(missing_ok=True)
-                _jobs.pop(job_id,None)
-    return {'id':job_id,'discarded':True}
 
 
 @app.post("/api/analyze", status_code=202)

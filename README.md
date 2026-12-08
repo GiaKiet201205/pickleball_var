@@ -1,6 +1,6 @@
 # 🏓 Pickleball VAR – đồ án khởi đầu
 
-**Video-only court + bounce MVP:** [Quick start / hướng dẫn](docs/VIDEO_BOUNCE_MVP.md). Start the usual backend and frontend, select a video in the original React UI to start analysis automatically. The original video is played with canvas overlays. No new MP4 or JSON file is generated.
+**Video-only court + bounce MVP:** [Quick start / hướng dẫn](docs/VIDEO_BOUNCE_MVP.md). Run `python -m pickvar.video_bounce --video input.mp4 --court-only` to test court recognition without weights. For contact candidates, add `--model models/ball_best.pt` instead of `--court-only`. No camera setup or IN/OUT decision is required.
 
 
 Hệ thống xem lại video hỗ trợ trọng tài Pickleball với **2 camera cố định**:
